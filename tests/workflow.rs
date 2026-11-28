@@ -6,6 +6,7 @@ use axum::{
     response::Response,
     routing::any,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use re0drive::{
     engine::Engine,
     models::{Resource, Subscription},
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -63,6 +64,13 @@ struct Fixture {
     receives: AtomicUsize,
     snaps: AtomicUsize,
     checkins: AtomicUsize,
+    added_episodes: AtomicUsize,
+    received_batches: Mutex<Vec<Vec<usize>>>,
+    partial_success: std::sync::atomic::AtomicBool,
+    duplicate_names: std::sync::atomic::AtomicBool,
+    paused_path: Mutex<Option<&'static str>>,
+    request_started: tokio::sync::Notify,
+    resume_request: tokio::sync::Notify,
 }
 impl Fixture {
     fn new(cost: Option<i64>, bad_unlock: bool, bad_receive: bool) -> Arc<Self> {
@@ -74,6 +82,13 @@ impl Fixture {
             receives: AtomicUsize::new(0),
             snaps: AtomicUsize::new(0),
             checkins: AtomicUsize::new(0),
+            added_episodes: AtomicUsize::new(0),
+            received_batches: Mutex::new(Vec::new()),
+            partial_success: false.into(),
+            duplicate_names: false.into(),
+            paused_path: Mutex::new(None),
+            request_started: tokio::sync::Notify::new(),
+            resume_request: tokio::sync::Notify::new(),
         })
     }
 }
@@ -83,11 +98,22 @@ fn json_response(v: Value) -> Response {
         .body(Body::from(v.to_string()))
         .unwrap()
 }
+fn fixture_file(id: usize, local: bool) -> Value {
+    let name = if id > 500 { format!("E{:02}.mkv", id - 500) } else { format!("Root-{id}.mkv") };
+    json!({"fid": if local { id + 1000 } else { id }.to_string(), "n":name,"sha":format!("{id:040x}"),"s":id*37})
+}
 async fn fixture(State(f): State<Arc<Fixture>>, req: Request) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
     let headers = req.headers().clone();
     let body = to_bytes(req.into_body(), 32 * 1024).await.unwrap();
+    let pause_at = *f.paused_path.lock().unwrap();
+    let paused = pause_at == Some(uri.path()) || (pause_at == Some("/files after receive")
+        && uri.path() == "/files" && f.receives.load(Ordering::SeqCst) > 1);
+    if paused && uri.path() != "/share/receive" {
+        f.request_started.notify_one();
+        f.resume_request.notified().await;
+    }
     if uri.path().starts_with("/api/") {
         let head = |k| headers.get(k).unwrap().to_str().unwrap();
         let url = Url::parse(&format!("http://fixture{uri}")).unwrap();
@@ -152,15 +178,26 @@ async fn fixture(State(f): State<Arc<Fixture>>, req: Request) -> Response {
                 .collect::<std::collections::HashMap<_, _>>();
             assert_eq!(q["share_code"], "fixture-share");
             assert_eq!(q["receive_code"], "a1b2");
-            assert_eq!(q["cid"], "0");
             assert_eq!(q["limit"], "100");
             let offset = q["offset"].parse::<usize>().unwrap();
+            if q["cid"] == "100" {
+                assert_eq!(offset, 0);
+                return json_response(json!({"state":true,"data":{"list":[{"cid":"300","n":"Season 1"}],"count":1}}));
+            }
+            if q["cid"] == "300" {
+                assert_eq!(offset, 0);
+                let count = 2 + f.added_episodes.load(Ordering::SeqCst);
+                let mut items = (1..=count).map(|n| fixture_file(500+n, false)).collect::<Vec<_>>();
+                if f.duplicate_names.load(Ordering::SeqCst) { items[3]["n"] = items[2]["n"].clone(); }
+                return json_response(json!({"state":true,"data":{"list":items,"count":count}}));
+            }
+            assert_eq!(q["cid"], "0");
             let items = (offset + 1..=(offset + 100).min(102))
                 .map(|id| {
                     if id == 100 {
                         json!({"fid":0,"cid":id.to_string(),"n":"directory"})
                     } else {
-                        json!({"fid":id.to_string()})
+                        fixture_file(id, false)
                     }
                 })
                 .collect::<Vec<_>>();
@@ -183,7 +220,11 @@ async fn fixture(State(f): State<Arc<Fixture>>, req: Request) -> Response {
                 .map(|s| s.parse::<usize>().unwrap())
                 .collect::<Vec<_>>();
             ids.sort();
-            assert_eq!(ids, (1..=102).collect::<Vec<_>>());
+            f.received_batches.lock().unwrap().push(ids);
+            if paused {
+                f.request_started.notify_one();
+                f.resume_request.notified().await;
+            }
             if f.bad_receive {
                 Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
@@ -192,6 +233,29 @@ async fn fixture(State(f): State<Arc<Fixture>>, req: Request) -> Response {
             } else {
                 json_response(json!({"state":true}))
             }
+        }
+        (Method::GET, "/files") => {
+            let url = Url::parse(&format!("http://fixture{uri}")).unwrap();
+            let cid = url.query_pairs().find(|(key, _)| key == "cid").unwrap().1;
+            let batches = f.received_batches.lock().unwrap();
+            let items = match cid.as_ref() {
+                "1100" => vec![json!({"cid":"1300","n":"Season 1"})],
+                "1300" => vec![fixture_file(501, true), fixture_file(502, true)],
+                "42" if batches.len() == 1 && f.added_episodes.load(Ordering::SeqCst) == 0 => {
+                    (1..=102).map(|id| if id == 100 { json!({"cid":"1100","n":"directory"}) } else { fixture_file(id, true) }).collect()
+                }
+                "42" if batches.len() > 1 => batches.last().unwrap().iter()
+                    .take(if f.partial_success.load(Ordering::SeqCst) { 1 } else { usize::MAX })
+                    .copied().map(|id| fixture_file(id, true)).collect(),
+                _ => vec![], // QMS removed the old package before the first incremental update.
+            };
+            let mut items = items;
+            if cid == "42" {
+                let mut existing = fixture_file(503, true);
+                existing["fid"] = json!("9900");
+                items.insert(0, existing); // Even identical content existed before the write.
+            }
+            json_response(json!({"state":true,"data":items}))
         }
         _ => Response::builder().status(404).body(Body::empty()).unwrap(),
     }
@@ -207,7 +271,9 @@ async fn harness(f: Arc<Fixture>) -> (Temp, Server, Engine) {
     s.re0_shared_secret = "fixture-key".into();
     s.cookie_115 = "UID=test; CID=test; SEID=test".into();
     store.save_settings(&s).await.unwrap();
-    let engine = Engine::with_providers(store, Providers::with_share_base(srv.base.clone()));
+    let mut providers = Providers::with_share_base(srv.base.clone());
+    providers.resolve_delay = std::time::Duration::ZERO;
+    let engine = Engine::with_providers(store, providers);
     (dir, srv, engine)
 }
 fn resource() -> Resource {
@@ -253,7 +319,8 @@ async fn signed_search_unlock_and_paginated_115_receive() {
     assert_eq!(e.store.job(id).await.unwrap().unwrap().status, "success");
     assert_eq!(f.unlocks.load(Ordering::SeqCst), 1);
     assert_eq!(f.receives.load(Ordering::SeqCst), 1);
-    assert_eq!(f.snaps.load(Ordering::SeqCst), 2);
+    assert_eq!(*f.received_batches.lock().unwrap(), vec![(1..=102).collect::<Vec<_>>()]);
+    assert_eq!(f.snaps.load(Ordering::SeqCst), 6);
     assert_eq!(e.store.job_stats().await.unwrap()["success"], 1);
     e.checkin().await.unwrap();
     assert_eq!(f.checkins.load(Ordering::SeqCst), 1);
@@ -266,6 +333,155 @@ async fn signed_search_unlock_and_paginated_115_receive() {
             .is_empty()
     );
 }
+#[tokio::test]
+async fn incremental_receives_only_new_leaf_files_after_reopening_database() {
+    let f = Fixture::new(Some(3), false, false);
+    let (dir, _srv, e) = harness(f.clone()).await;
+    let update = || e.enqueue_incremental(resource(), "42".into());
+    let missing = update().await.unwrap().unwrap();
+    e.execute_job(missing.clone()).await.unwrap();
+    assert_eq!(e.store.job(missing.id).await.unwrap().unwrap().status, "skipped");
+    assert_eq!(f.unlocks.load(Ordering::SeqCst), 0);
+    assert_eq!(f.snaps.load(Ordering::SeqCst), 0);
+
+    let initial = e.enqueue(resource(), "42".into(), 3, None).await.unwrap().unwrap();
+    assert!(update().await.unwrap().is_none(), "full transfer is already queued");
+    e.execute_job(initial).await.unwrap();
+    let providers = e.providers.clone();
+    drop(e);
+    let e = Engine::with_providers(Store::open(&dir.0).await.unwrap(), providers);
+    {
+        let db = rusqlite::Connection::open(dir.0.join("re0drive.db")).unwrap();
+        let encrypted: String = db.query_row("SELECT encrypted FROM unlocked_shares", [], |r| r.get(0)).unwrap();
+        let raw = STANDARD.decode(encrypted).unwrap();
+        assert!(raw.len() > 28, "stored nonce, ciphertext and authentication tag");
+        assert!(!String::from_utf8_lossy(&raw).contains("115.com/s/fixture-share"));
+        assert!(!String::from_utf8_lossy(&raw).contains("password=a1b2"));
+    }
+    assert!(e.enqueue(resource(), "42".into(), 3, None).await.unwrap().is_none());
+    let wrong_target = e.enqueue_incremental(resource(), "43".into()).await.unwrap().unwrap();
+    e.execute_job(wrong_target.clone()).await.unwrap();
+    assert!(e.store.job(wrong_target.id).await.unwrap().unwrap().message.contains("缓存"));
+
+    let update = || e.enqueue_incremental(resource(), "42".into());
+    f.added_episodes.store(1, Ordering::SeqCst);
+    let (a, b) = tokio::join!(update(), update());
+    let admitted: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+    assert_eq!(admitted.len(), 1, "concurrent submissions admit exactly one job");
+    let job = admitted.into_iter().next().unwrap();
+    let (a, b) = tokio::join!(e.execute_job(job.clone()), e.execute_job(job.clone()));
+    a.unwrap();
+    b.unwrap();
+    let job = e.store.job(job.id).await.unwrap().unwrap();
+    assert_eq!(job.status, "success");
+    assert_eq!(job.received.iter().map(|r| r.share_id.as_str()).collect::<Vec<_>>(), ["503"]);
+    assert_eq!(job.received[0].local_id, "1503", "never bind the pre-existing identical file");
+
+    f.added_episodes.store(2, Ordering::SeqCst);
+    e.execute_job(update().await.unwrap().unwrap()).await.unwrap();
+    let unchanged = update().await.unwrap().unwrap();
+    e.execute_job(unchanged.clone()).await.unwrap();
+    let unchanged = e.store.job(unchanged.id).await.unwrap().unwrap();
+    assert_eq!(unchanged.status, "success");
+    assert!(unchanged.received.is_empty());
+    assert_eq!(*f.received_batches.lock().unwrap(), vec![(1..=102).collect::<Vec<_>>(), vec![503], vec![504]]);
+    assert_eq!(f.unlocks.load(Ordering::SeqCst), 1, "only the full transfer calls unlock");
+}
+
+#[tokio::test]
+async fn a_share_changed_during_full_receive_is_not_an_incremental_baseline() {
+    let f = Fixture::new(Some(3), false, false);
+    let (_dir, _srv, e) = harness(f.clone()).await;
+    *f.paused_path.lock().unwrap() = Some("/share/receive");
+    let full = e.enqueue(resource(), "42".into(), 3, None).await.unwrap().unwrap();
+    let e = Arc::new(e);
+    let worker = tokio::spawn({
+        let e = e.clone();
+        let full = full.clone();
+        async move { e.execute_job(full).await.unwrap() }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), f.request_started.notified()).await.unwrap();
+    f.added_episodes.store(1, Ordering::SeqCst);
+    *f.paused_path.lock().unwrap() = None;
+    f.resume_request.notify_one();
+    worker.await.unwrap();
+    assert_eq!(e.store.job(full.id).await.unwrap().unwrap().status, "success");
+
+    let incremental = e.enqueue_incremental(resource(), "42".into()).await.unwrap().unwrap();
+    e.execute_job(incremental.clone()).await.unwrap();
+    let saved = e.store.job(incremental.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, "skipped");
+    assert!(saved.message.contains("基线"));
+    assert_eq!(f.receives.load(Ordering::SeqCst), 1);
+    assert_eq!(f.unlocks.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn incremental_rejects_duplicate_names_and_does_not_confirm_partial_success() {
+    let f = Fixture::new(Some(3), false, false);
+    let (_dir, _srv, e) = harness(f.clone()).await;
+    let initial = e.enqueue(resource(), "42".into(), 3, None).await.unwrap().unwrap();
+    e.execute_job(initial).await.unwrap();
+    let update = || e.enqueue_incremental(resource(), "42".into());
+    f.added_episodes.store(2, Ordering::SeqCst);
+    f.duplicate_names.store(true, Ordering::SeqCst);
+    let job = update().await.unwrap().unwrap();
+    e.execute_job(job.clone()).await.unwrap();
+    assert_eq!(e.store.job(job.id).await.unwrap().unwrap().status, "failed");
+    assert_eq!(f.receives.load(Ordering::SeqCst), 1);
+
+    f.duplicate_names.store(false, Ordering::SeqCst);
+    f.partial_success.store(true, Ordering::SeqCst);
+    let job = update().await.unwrap().unwrap();
+    e.execute_job(job.clone()).await.unwrap();
+    let saved = e.store.job(job.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, "needs_review");
+    assert!(serde_json::to_value(&saved).unwrap().get("file_history").is_none());
+    assert_eq!(*f.received_batches.lock().unwrap(), vec![(1..=102).collect::<Vec<_>>(), vec![503, 504]]);
+    assert!(update().await.unwrap().is_none());
+    assert_eq!(f.unlocks.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn incremental_restart_replays_only_read_only_work() {
+    for (path, recovered_status) in [("/share/snap", "queued"), ("/files", "queued"), ("/share/receive", "needs_review"), ("/files after receive", "needs_review")] {
+        let f = Fixture::new(Some(3), false, false);
+        let (dir, _srv, e) = harness(f.clone()).await;
+        let initial = e.enqueue(resource(), "42".into(), 3, None).await.unwrap().unwrap();
+        e.execute_job(initial).await.unwrap();
+        f.added_episodes.store(1, Ordering::SeqCst);
+        *f.paused_path.lock().unwrap() = Some(path);
+        let job = e.enqueue_incremental(resource(), "42".into()).await.unwrap().unwrap();
+        let id = job.id.clone();
+        let e = Arc::new(e);
+        let worker = tokio::spawn({
+            let e = e.clone();
+            async move { e.execute_job(job).await.unwrap() }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), f.request_started.notified()).await.unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        *f.paused_path.lock().unwrap() = None;
+        f.resume_request.notify_one();
+        let providers = e.providers.clone();
+        drop(e);
+
+        let e = Engine::with_providers(Store::open(&dir.0).await.unwrap(), providers);
+        e.store.recover_jobs().await.unwrap();
+        let recovered = e.store.job(id).await.unwrap().unwrap();
+        assert_eq!(recovered.status, recovered_status, "interrupted {path}");
+        if recovered_status == "needs_review" {
+            assert!(e.store.pending_job().await.unwrap().is_none());
+            assert!(e.enqueue_incremental(resource(), "42".into()).await.unwrap().is_none());
+        } else {
+            e.execute_job(recovered.clone()).await.unwrap();
+            assert_eq!(e.store.job(recovered.id).await.unwrap().unwrap().status, "success");
+        }
+        assert_eq!(f.received_batches.lock().unwrap().as_slice(), &[(1..=102).collect::<Vec<_>>(), vec![503]]);
+        assert_eq!(f.unlocks.load(Ordering::SeqCst), 1);
+    }
+}
+
 #[tokio::test]
 async fn fresh_cost_over_cap_or_unknown_never_unlocks() {
     for cost in [Some(8), None, Some(-1)] {

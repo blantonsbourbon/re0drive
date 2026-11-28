@@ -225,6 +225,12 @@ impl Subscription {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct FileHistory {
+    pub share: String,
+    pub ids: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
     pub resource: Resource,
@@ -237,9 +243,20 @@ pub struct Job {
     pub updated_at: i64,
     pub mode: String,
     pub account_key: String,
+    #[serde(default)]
+    pub incremental: bool,
+    /// Confirmed share file IDs, including descendants of received directories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file_history: Option<FileHistory>,
     /// Items received into 115 with their local ids (filled after a successful receive).
     #[serde(default)]
     pub received: Vec<ReceivedItem>,
+}
+
+impl Job {
+    pub(crate) fn transfer_scope(&self) -> String {
+        format!("{}:{}:{}", self.account_key, self.resource.slug, self.target_cid)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

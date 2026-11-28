@@ -9,13 +9,14 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use url::Url;
 
-/// One top-level entry of a 115 share (from `share/snap`).
+/// One entry of a 115 share (from `share/snap`).
 #[derive(Clone, Debug)]
 pub struct ShareEntry {
     pub id: String,
     pub name: String,
     pub is_dir: bool,
     pub size: i64,
+    pub(crate) sha1: String,
 }
 
 #[derive(Clone)]
@@ -350,19 +351,45 @@ impl Providers {
         share_url: &str,
         target_cid: &str,
     ) -> Result<Vec<ShareEntry>> {
-        let (share_code, receive_code) = parse_115_share(share_url)?;
+        let share = parse_115_share(share_url)?;
+        let root = self.share_root(s, &share).await?;
+        self.receive_entries(s, &share, target_cid, &root).await?;
+        Ok(root)
+    }
+    pub(crate) async fn share_root(&self, s: &Settings, share: &(String, String)) -> Result<Vec<ShareEntry>> {
         if s.mode == "demo" {
             return Ok((1..=3)
-                .map(|i| ShareEntry { id: format!("{i}"), name: format!("demo-{i}.mkv"), is_dir: false, size: 0 })
+                .map(|i| ShareEntry { id: format!("{i}"), name: format!("demo-{i}.mkv"), is_dir: false, size: 0, sha1: String::new() })
                 .collect());
         }
-        if s.cookie_115.is_empty() {
-            return Err(AppError::bad("请先配置 115 Cookie"));
+        self.share_dir(share, "0", &mut 120).await
+    }
+    pub(crate) async fn share_files(&self, share: &(String, String), mut entries: Vec<ShareEntry>) -> Result<Vec<ShareEntry>> {
+        let mut budget = 120;
+        let mut dirs = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        let mut files = Vec::new();
+        while let Some(entry) = entries.pop() {
+            if entry.is_dir {
+                if !dirs.insert(entry.id.clone()) {
+                    return Err(AppError::upstream("115 分享目录结构重复或已变化"));
+                }
+                entries.extend(self.share_dir(share, &entry.id, &mut budget).await?);
+            } else if ids.insert(entry.id.clone()) {
+                files.push(entry);
+            } else {
+                return Err(AppError::upstream("115 分享文件列表重复或已变化"));
+            }
         }
-        let mut file_ids = BTreeSet::new();
+        Ok(files)
+    }
+    async fn share_dir(&self, (share_code, receive_code): &(String, String), cid: &str, budget: &mut usize) -> Result<Vec<ShareEntry>> {
+        let mut seen = BTreeSet::new();
         let mut entries: Vec<ShareEntry> = vec![];
         let mut offset = 0usize;
-        for _ in 0..120 {
+        let mut expected = None;
+        while *budget > 0 {
+            *budget -= 1;
             let url = format!("{}/share/snap", self.share_base.trim_end_matches('/'));
             let response = self
                 .http
@@ -371,7 +398,7 @@ impl Providers {
                 .query(&[
                     ("share_code", share_code.as_str()),
                     ("receive_code", receive_code.as_str()),
-                    ("cid", "0"),
+                    ("cid", cid),
                     ("offset", &offset.to_string()),
                     ("limit", "100"),
                     ("app_ver", "99.99.99.99"),
@@ -380,7 +407,7 @@ impl Providers {
                 .await
                 .map_err(|_| AppError::upstream("读取 115 分享列表失败"))?;
             let value = read_json(response, "115 分享").await?;
-            check_success(&value, "115 分享")?;
+            check_success(&value, "115 分享").map_err(|_| AppError::upstream("115 分享不可读取，请检查链接是否仍有效"))?;
             let data = value.get("data").unwrap_or(&value);
             let list = data
                 .get("list")
@@ -395,37 +422,55 @@ impl Providers {
                 } else {
                     (text(item, &["cid"]), true)
                 };
-                if !id.is_empty() && id != "0" {
-                    if !crate::models::valid_cid(&id) {
-                        return Err(AppError::upstream("115 分享返回了无效文件 ID"));
-                    }
-                    if file_ids.insert(id.clone()) {
-                        entries.push(ShareEntry {
-                            id,
-                            name: text(item, &["n", "file_name", "name"]),
-                            is_dir,
-                            size: item.get("s").or_else(|| item.get("size")).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(0),
-                        });
-                    }
+                if id == "0" || !crate::models::valid_cid(&id) {
+                    return Err(AppError::upstream("115 分享返回了无效的条目 ID"));
                 }
+                if !seen.insert(id.clone()) {
+                    if cid == "0" { continue; }
+                    return Err(AppError::upstream("115 分享返回了重复的条目 ID"));
+                }
+                entries.push(ShareEntry {
+                    id,
+                    name: text(item, &["n", "file_name", "name"]),
+                    is_dir,
+                    size: item.get("s").or_else(|| item.get("size")).and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(0),
+                    sha1: file_hash(item),
+                });
             }
             offset += list.len();
-            if list.len() < 100
-                || data
-                    .get("count")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|n| offset >= n as usize)
-            {
-                break;
+            let count = data.get("count").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+            if let Some(count) = count {
+                if expected.is_some_and(|n| n != count) || offset as u64 > count {
+                    return Err(AppError::upstream("115 分享分页期间发生变化"));
+                }
+                if offset as u64 == count {
+                    return Ok(entries);
+                }
+                expected = Some(count);
+            } else if expected.is_none() && list.len() < 100 {
+                return Ok(entries);
             }
-            if offset >= 12000 {
-                return Err(AppError::bad("分享超过 12000 个顶层条目，请拆分转存"));
+            if list.is_empty() {
+                return Err(AppError::upstream("115 分享分页提前结束"));
             }
         }
-        if file_ids.is_empty() {
+        Err(AppError::bad("115 分享扫描超过分页上限"))
+    }
+    /// Returns false for the legacy "no need to receive again" response, which does not confirm
+    /// which files arrived and therefore cannot establish a receipt history.
+    pub(crate) async fn receive_entries(
+        &self, s: &Settings, (share_code, receive_code): &(String, String), target_cid: &str, entries: &[ShareEntry],
+    ) -> Result<bool> {
+        if entries.is_empty() {
             return Err(AppError::bad("分享没有可转存的文件"));
         }
-        let ids = file_ids.iter().cloned().collect::<Vec<_>>().join(",");
+        if s.mode == "demo" {
+            return Ok(true);
+        }
+        if s.cookie_115.is_empty() {
+            return Err(AppError::bad("请先配置 115 Cookie"));
+        }
+        let ids = entries.iter().map(|entry| entry.id.as_str()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(",");
         let response = self
             .http
             .post(format!(
@@ -444,18 +489,26 @@ impl Providers {
             .await
             .map_err(|_| AppError::upstream("115 接收响应未收到，请在网盘中核对结果"))?;
         let v = read_json(response, "115 转存").await?;
-        if !text(&v, &["error", "message", "msg"]).contains("无需重复接收") {
-            check_success(&v, "115 转存")?;
-            if v.get("state").and_then(Value::as_bool) != Some(true) {
-                return Err(AppError::upstream(
-                    "115 接收响应缺少成功标识，请在网盘中核对结果",
-                ));
-            }
+        if text(&v, &["error", "message", "msg"]).contains("无需重复接收") {
+            return Ok(false);
         }
-        Ok(entries)
+        check_success(&v, "115 转存").map_err(|_| AppError::upstream("115 未确认接收成功，请在网盘中核对结果"))?;
+        if v.get("state").and_then(Value::as_bool) != Some(true) {
+            return Err(AppError::upstream(
+                "115 接收响应缺少成功标识，请在网盘中核对结果",
+            ));
+        }
+        Ok(true)
     }
     /// List the newest entries of a 115 folder with the user's cookie (read-only).
     pub async fn list_115_dir(&self, s: &Settings, cid: &str) -> Result<Vec<Value>> {
+        self.list_115_files(s, cid, 1150, false).await
+    }
+    pub(crate) async fn receive_snapshot(&self, s: &Settings, cid: &str) -> Result<Vec<Value>> {
+        if s.mode == "demo" { return Ok(vec![]); }
+        self.list_115_files(s, cid, 1150, true).await
+    }
+    async fn list_115_files(&self, s: &Settings, cid: &str, limit: usize, complete: bool) -> Result<Vec<Value>> {
         let response = self
             .http
             .get(format!("{}/files", self.share_base.trim_end_matches('/')))
@@ -465,7 +518,7 @@ impl Providers {
                 ("aid", "1"),
                 ("cid", cid),
                 ("offset", "0"),
-                ("limit", "1150"),
+                ("limit", &limit.to_string()),
                 ("show_dir", "1"),
                 ("o", "user_ptime"),
                 ("asc", "0"),
@@ -476,16 +529,21 @@ impl Providers {
             .map_err(|_| AppError::upstream("列出 115 目标目录失败"))?;
         let v = read_json(response, "115 目录").await?;
         check_success(&v, "115 目录")?;
-        Ok(v.get("data").and_then(Value::as_array).cloned().unwrap_or_default())
+        let items = v.get("data").and_then(Value::as_array)
+            .ok_or_else(|| AppError::upstream("115 目录响应缺少文件列表"))?;
+        let count = v.get("count").and_then(|n| n.as_u64().or_else(|| n.as_str()?.parse().ok()));
+        if complete && (items.len() >= limit || count.is_some_and(|n| n != items.len() as u64)) {
+            return Err(AppError::upstream("目标目录列表不完整，无法可靠确认新增文件"));
+        }
+        Ok(items.clone())
     }
-    /// After a successful receive, resolve each received entry to its local id in `target_cid`
-    /// by matching names in the target folder listing. Files use the listed `fid`; folders use their
-    /// own `cid` (never the listed parent cid). Retries briefly while 115 finishes the copy.
-    pub async fn resolve_received(
+    /// Only a unique new local item can be reported as the result of the receive.
+    pub(crate) async fn resolve_received(
         &self,
         s: &Settings,
         entries: &[ShareEntry],
         target_cid: &str,
+        before: &[Value],
     ) -> Result<Vec<ReceivedItem>> {
         let mut out: Vec<ReceivedItem> = entries
             .iter()
@@ -504,19 +562,28 @@ impl Providers {
             }
             return Ok(out);
         }
+        let old: BTreeSet<_> = before.iter().map(local_entry_id).collect();
+        let mut entry_names = std::collections::BTreeMap::<_, usize>::new();
+        for e in entries { *entry_names.entry((e.is_dir, e.name.as_str())).or_default() += 1; }
         for attempt in 0..3 {
             if attempt > 0 {
                 tokio::time::sleep(self.resolve_delay).await;
             }
-            let listing = self.list_115_dir(s, target_cid).await?;
-            for r in out.iter_mut().filter(|r| r.local_id.is_empty() && !r.name.is_empty()) {
-                let found = listing.iter().find(|item| {
-                    let fid = text(item, &["fid"]);
-                    let is_dir = fid.is_empty() || fid == "0";
-                    is_dir == r.is_dir && text(item, &["n", "file_name", "name"]) == r.name
+            let listing = self.receive_snapshot(s, target_cid).await?;
+            for (r, entry) in out.iter_mut().zip(entries) {
+                r.local_id.clear();
+                if r.name.is_empty() || entry_names[&(r.is_dir, entry.name.as_str())] != 1 {
+                    continue;
+                }
+                let mut candidates = listing.iter().filter(|item| {
+                    let (is_dir, id) = local_entry_id(item);
+                    is_dir == r.is_dir && id != "0" && crate::models::valid_cid(&id)
+                        && !old.contains(&(is_dir, id))
+                        && text(item, &["n", "file_name", "name"]) == r.name
+                        && (entry.sha1.is_empty() || file_hash(item) == entry.sha1)
                 });
-                if let Some(item) = found {
-                    r.local_id = if r.is_dir { text(item, &["cid"]) } else { text(item, &["fid"]) };
+                if let (Some(item), None) = (candidates.next(), candidates.next()) {
+                    r.local_id = local_entry_id(item).1;
                     if r.size == 0 {
                         r.size = item.get("s").and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(0);
                     }
@@ -528,6 +595,54 @@ impl Providers {
         }
         Ok(out)
     }
+
+    /// A success flag alone does not prove which files landed. Check the content hashes in
+    /// the newly created local trees; count duplicate hashes rather than treating them as a set.
+    pub(crate) async fn confirm_contents(
+        &self, s: &Settings, roots: &[ReceivedItem], files: &[ShareEntry],
+    ) -> Result<bool> {
+        if s.mode == "demo" { return Ok(true); }
+        if roots.iter().any(|item| item.local_id.is_empty()) || files.iter().any(|file| file.sha1.is_empty()) {
+            return Ok(false);
+        }
+        let mut expected = std::collections::BTreeMap::<_, usize>::new();
+        for file in files { *expected.entry(file.sha1.as_str()).or_default() += 1; }
+        // Root file hashes were checked by resolve_received. Count only independently seen IDs.
+        for root in roots.iter().filter(|item| !item.is_dir) {
+            let Some(count) = files.iter().find(|file| file.id == root.share_id)
+                .and_then(|file| expected.get_mut(file.sha1.as_str())) else { return Ok(false) };
+            *count -= 1;
+        }
+        let mut dirs: Vec<_> = roots.iter().filter(|item| item.is_dir).map(|item| item.local_id.clone()).collect();
+        let mut seen = BTreeSet::new();
+        let mut seen_files: BTreeSet<_> = roots.iter().filter(|item| !item.is_dir).map(|item| item.local_id.clone()).collect();
+        while expected.values().any(|&count| count > 0) {
+            let Some(cid) = dirs.pop() else { return Ok(false) };
+            if seen.len() == 120 || !seen.insert(cid.clone()) { return Ok(false); }
+            for item in self.receive_snapshot(s, &cid).await? {
+                let (is_dir, id) = local_entry_id(&item);
+                if id == "0" || !crate::models::valid_cid(&id) { return Ok(false); }
+                if is_dir {
+                    dirs.push(id);
+                } else if seen_files.insert(id) {
+                    if let Some(count) = expected.get_mut(file_hash(&item).as_str()) {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn local_entry_id(item: &Value) -> (bool, String) {
+    let fid = text(item, &["fid", "file_id"]);
+    if fid.is_empty() || fid == "0" { (true, text(item, &["cid"])) } else { (false, fid) }
+}
+
+fn file_hash(item: &Value) -> String {
+    let hash = text(item, &["sha", "sha1"]);
+    if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) { hash.to_ascii_lowercase() } else { String::new() }
 }
 impl Default for Providers {
     fn default() -> Self {

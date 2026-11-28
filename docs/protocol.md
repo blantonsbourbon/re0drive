@@ -46,6 +46,10 @@ API Header：`X-Install-Id`、`X-Timestamp`、`X-Nonce`、`X-Signature`。JSON b
 4. POST `https://webapi.115.com/share/receive`，发送目标账号 Cookie 和 form body：`share_code, receive_code, file_id=逗号分隔ID, cid=目标目录ID`。
 5. 只有明确的 `state:true` 或“无需重复接收”响应才能标记接收成功。失败、缺少成功标识或响应中断都保留为待核对。
 
+普通转存仍以顶层条目发起接收。只有接收返回成功、所复制目录的文件 ID 在接收前后保持一致，并且能在目标下新建的目录和文件中核实全部源文件的 SHA-1，才记录逐文件基线。
+
+增量任务不调用中转解锁。它读取同一账号配置、资源和目标目录的加密缓存链接，用 `share/snap` 分页遍历目录 CID，并用成功接收记录过滤文件 ID。`share/receive` 只提交新增文件的 ID；收到成功响应后，还必须用目标目录中新增且唯一的本地 ID 和匹配的 SHA-1 确认每个文件。响应不明确、结果不齐全或在确认过程中中断的写入不会重试。
+
 此流程不经过开发者 OpenAPI，不下载再上传文件。
 
 ## 模块职责

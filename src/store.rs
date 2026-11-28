@@ -1,9 +1,9 @@
-use crate::models::{Activity, Job, Settings, Subscription};
+use crate::models::{Activity, FileHistory, Job, Settings, Subscription};
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
 };
 use rand::RngCore;
 use rusqlite::{OptionalExtension, params};
@@ -55,6 +55,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY, doc TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, dedup TEXT NOT NULL UNIQUE, status TEXT NOT NULL, doc TEXT NOT NULL, created_at INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status,created_at);
+            CREATE TABLE IF NOT EXISTS unlocked_shares(scope TEXT PRIMARY KEY, encrypted TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,message TEXT NOT NULL,created_at INTEGER NOT NULL);")?; Ok(()) }).await?;
         let store = Self {
             db,
@@ -327,11 +328,86 @@ impl Store {
             .await?;
         Ok(())
     }
-    pub async fn enqueue(&self, job: &Job, dedup: String) -> Result<bool> {
+    pub async fn enqueue(&self, job: &Job) -> Result<bool> {
         let id = job.id.clone();
+        let dedup = job.transfer_scope();
         let doc = serde_json::to_string(job)?;
         let created = job.created_at;
-        Ok(self.db.call(move|c|Ok(c.execute("INSERT INTO jobs(id,dedup,status,doc,created_at) VALUES(?1,?2,'queued',?3,?4) ON CONFLICT(dedup) DO UPDATE SET id=excluded.id,status=excluded.status,doc=excluded.doc,created_at=excluded.created_at WHERE jobs.status='skipped'",params![id,dedup,doc,created])?==1)).await?)
+        // Keep the original exact key for full transfers. Incremental keys add an ID suffix;
+        // binding the prefix pattern lets SQLite use the unique dedup index.
+        let incremental_keys = format!("{dedup}:*");
+        if job.incremental {
+            return Ok(self.db.call(move |c| Ok(c.execute(
+                "INSERT INTO jobs(id,dedup,status,doc,created_at)
+                 SELECT ?1,?2 || ':' || ?1,'queued',?3,?4 WHERE NOT EXISTS (
+                   SELECT 1 FROM jobs WHERE (dedup=?2 OR dedup GLOB ?5)
+                   AND status IN ('queued','checking','unlocking','transferring','needs_review')
+                 )",
+                params![id, dedup, doc, created, incremental_keys],
+            )? == 1)).await?);
+        }
+        Ok(self.db.call(move |c| Ok(c.execute(
+            "INSERT INTO jobs(id,dedup,status,doc,created_at)
+             SELECT ?1,?2,'queued',?3,?4 WHERE NOT EXISTS (
+               SELECT 1 FROM jobs WHERE dedup GLOB ?5
+               AND status IN ('queued','checking','transferring','needs_review')
+             ) ON CONFLICT(dedup) DO UPDATE SET id=excluded.id,status=excluded.status,
+                 doc=excluded.doc,created_at=excluded.created_at WHERE jobs.status='skipped'",
+            params![id, dedup, doc, created, incremental_keys],
+        )? == 1)).await?)
+    }
+    pub(crate) async fn receipt_history(&self, scope: String) -> Result<Option<FileHistory>> {
+        Ok(self.db.call(move |c| {
+            let incremental_keys = format!("{scope}:*");
+            let mut stmt = c.prepare(
+                "SELECT dedup,doc ->> '$.file_history' FROM jobs
+                 WHERE status='success' AND (dedup=?1 OR dedup GLOB ?2)
+                 ORDER BY (dedup=?1) DESC",
+            )?;
+            let mut rows = stmt.query([&scope, &incremental_keys])?;
+            let Some(row) = rows.next()? else { return Ok(None) };
+            if row.get::<_, String>(0)? != scope { return Ok(None) }
+            let Some(doc) = row.get::<_, Option<String>>(1)? else { return Ok(None) };
+            let mut history: FileHistory = decode(doc)?;
+            while let Some(row) = rows.next()? {
+                if let Some(doc) = row.get::<_, Option<String>>(1)? {
+                    let confirmed: FileHistory = decode(doc)?;
+                    if confirmed.share != history.share { return Ok(None) }
+                    history.ids.extend(confirmed.ids);
+                }
+            }
+            Ok(Some(history))
+        }).await?)
+    }
+    pub(crate) async fn save_unlocked_share(&self, scope: String, link: &str) -> Result<()> {
+        let mut nonce = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let aad = format!("unlocked-share:{scope}");
+        let ciphertext = ChaCha20Poly1305::new((&*self.key).into())
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: link.as_bytes(), aad: aad.as_bytes() })
+            .map_err(|_| anyhow::anyhow!("share link encryption failed"))?;
+        let encrypted = STANDARD.encode([nonce.as_slice(), &ciphertext].concat());
+        self.db.call(move |c| {
+            c.execute("INSERT INTO unlocked_shares VALUES(?1,?2)
+                       ON CONFLICT(scope) DO UPDATE SET encrypted=excluded.encrypted",
+                      params![scope, encrypted])?;
+            Ok(())
+        }).await?;
+        Ok(())
+    }
+    pub(crate) async fn unlocked_share(&self, scope: String) -> Result<Option<String>> {
+        let aad = format!("unlocked-share:{scope}");
+        let encrypted: Option<String> = self.db.call(move |c| Ok(c.query_row(
+            "SELECT encrypted FROM unlocked_shares WHERE scope=?1",
+            [scope], |r| r.get(0),
+        ).optional()?)).await?;
+        let Some(encrypted) = encrypted else { return Ok(None) };
+        let data = STANDARD.decode(encrypted)?;
+        anyhow::ensure!(data.len() > 12, "invalid encrypted share link");
+        let plaintext = ChaCha20Poly1305::new((&*self.key).into())
+            .decrypt(Nonce::from_slice(&data[..12]), Payload { msg: &data[12..], aad: aad.as_bytes() })
+            .map_err(|_| anyhow::anyhow!("share link decryption failed"))?;
+        Ok(Some(String::from_utf8(plaintext).map_err(|_| anyhow::anyhow!("invalid decrypted share link"))?))
     }
     pub async fn jobs(&self) -> Result<Vec<Job>> {
         Ok(self
@@ -383,6 +459,14 @@ impl Store {
             })
             .await?;
         Ok(())
+    }
+    pub(crate) async fn claim_job(&self, job: &Job) -> Result<bool> {
+        let id = job.id.clone();
+        let doc = serde_json::to_string(job)?;
+        Ok(self.db.call(move |c| Ok(c.execute(
+            "UPDATE jobs SET status='checking',doc=?2 WHERE id=?1 AND status='queued'",
+            params![id, doc],
+        )? == 1)).await?)
     }
     pub async fn recover_jobs(&self) -> Result<()> {
         let active: Vec<Job> = self

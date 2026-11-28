@@ -206,11 +206,12 @@ async fn token_revoke(State(app): State<App>) -> Result<Json<Value>> {
     app.store.activity("security", "已撤销机器令牌").await?;
     Ok(Json(json!({"ok":true})))
 }
-/// Job as exposed over the API: without the internal account fingerprint.
+/// Job as exposed over the API: without internal account and receipt data.
 fn public_job(job: &crate::models::Job) -> Value {
     let mut v = json!(job);
     if let Some(o) = v.as_object_mut() {
         o.remove("account_key");
+        o.remove("file_history");
     }
     v
 }
@@ -654,6 +655,8 @@ struct Transfer {
     /// Optional; missing = the selected version's listed price.
     #[serde(default)]
     max_points: Option<i64>,
+    #[serde(default)]
+    incremental: bool,
 }
 async fn enqueue(State(app): State<App>, Json(v): Json<Transfer>) -> Result<Json<Value>> {
     if v.target_cid.as_deref().is_some_and(|c| !valid_cid(c))
@@ -661,9 +664,11 @@ async fn enqueue(State(app): State<App>, Json(v): Json<Transfer>) -> Result<Json
     {
         return Err(AppError::bad("目标目录或积分上限无效"));
     }
-    let job = app
-        .enqueue_opt(v.resource, v.target_cid, v.max_points, None)
-        .await?;
+    let job = if v.incremental {
+        app.enqueue_incremental(v.resource, v.target_cid.unwrap_or_else(|| "0".into())).await?
+    } else {
+        app.enqueue_opt(v.resource, v.target_cid, v.max_points, None).await?
+    };
     Ok(Json(json!({"job":job.as_ref().map(public_job),"duplicate":job.is_none()})))
 }
 #[derive(Deserialize)]
@@ -683,6 +688,13 @@ async fn retry_job(
         .ok_or_else(|| AppError::bad("任务不存在"))?;
     if !matches!(job.status.as_str(), "failed" | "needs_review" | "skipped") {
         return Err(AppError::bad("这个任务不需要重试"));
+    }
+    if job.incremental {
+        return Err(AppError::bad(if job.status == "needs_review" {
+            "增量接收结果未确认，不能自动重试，请核对网盘"
+        } else {
+            "请重新提交增量更新请求"
+        }));
     }
     if job.status == "needs_review" && !v.reviewed {
         return Err(AppError::bad("请先核对积分和网盘中的结果"));

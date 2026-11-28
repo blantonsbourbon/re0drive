@@ -113,15 +113,19 @@ async fn fixture(State(calls): State<Arc<Calls>>, req: Request) -> Response {
         (Method::GET, p) if p.starts_with("/api/resources/movie/") => j(json!({"success":true,"data":[],"total":0})),
         (Method::GET, p) if p.starts_with("/api/shares/") => j(json!({"success":true,"data":{"unlock_points":2,"is_unlocked":false,"pan_type":"115"}})),
         (Method::POST, "/api/resources/unlock") => j(json!({"success":true,"data":{"full_url":"https://115.com/s/swfixture","access_code":"ab12"}})),
+        (Method::GET, "/share/snap") if q["cid"] == SHARE_DIR => j(json!({"state":true,"data":{"count":0,"list":[]}})),
         (Method::GET, "/share/snap") => j(json!({"state":true,"data":{"count":2,"list":[
-            {"fid":SHARE_FID,"cid":"0","n":"Fixture.Movie.2160p.mkv","s":"62599999999"},
+            {"fid":SHARE_FID,"cid":"0","n":"Fixture.Movie.2160p.mkv","s":"62599999999","sha":"1111111111111111111111111111111111111111"},
             {"cid":SHARE_DIR,"n":"Extras"}
         ]}})),
         (Method::POST, "/share/receive") => j(json!({"state":true})),
         (Method::GET, "/files") => {
             let cid = q["cid"].clone();
+            if calls.count(&format!("POST /share/receive cid={cid}")) == 0 {
+                return j(json!({"state":true,"data":[]}));
+            }
             j(json!({"state":true,"data":[
-                {"fid":LOCAL_FID,"cid":cid,"n":"Fixture.Movie.2160p.mkv","s":62599999999u64},
+                {"fid":LOCAL_FID,"cid":cid,"n":"Fixture.Movie.2160p.mkv","s":62599999999u64,"sha":"1111111111111111111111111111111111111111"},
                 {"cid":LOCAL_DIR,"pid":cid,"n":"Extras"},
                 {"fid":"9003","cid":cid,"n":"unrelated.mkv","s":1}
             ]}))
@@ -268,7 +272,21 @@ async fn acceptance3_job_result_contains_local_fid() {
     let all = calls.all();
     assert!(all.contains(&"POST /share/receive cid=3482983666605360884".to_string()));
     assert!(all.contains(&"GET /files cid=3482983666605360884".to_string()));
+    assert!(job.get("file_history").is_none());
+
+    let v: Value = client().post(format!("{}/api/jobs", srv.base)).bearer_auth(&token)
+        .json(&json!({"resource":resource,"target_cid":"3482983666605360884","incremental":true}))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["duplicate"], false);
+    assert_eq!(v["job"]["incremental"], true);
+    assert_eq!(v["job"]["max_points"], 0);
+    let job = e.store.pending_job().await.unwrap().unwrap();
+    e.execute_job(job.clone()).await.unwrap();
+    let updated = e.store.job(job.id).await.unwrap().unwrap();
+    assert_eq!(updated.status, "success");
+    assert!(updated.received.is_empty());
     assert_eq!(calls.count("POST /api/resources/unlock"), 1);
+    assert_eq!(calls.count("POST /share/receive cid=3482983666605360884"), 1);
 }
 
 // P1: target_cid is optional; empty = root (0).

@@ -131,6 +131,14 @@ curl -s -H "Authorization: Bearer $TOKEN" $RE0DRIVE/api/jobs/<job_id>
 - 每项含 `slug`、`title`、`pan_type`、`selectable`（仅 115 为 true）、`share_size` / `video_resolution` / `source` / `subtitle_*`（多为数组）、`unlock_points`、`is_unlocked`、`remark`。
 - 任务：`target_cid` 可省略（= 根目录 `0`）；`max_points` 可省略（= 该版本标价，解锁前重查）。成功后 `received[]` 含 `share_id` / `local_id` / `parent_cid` / `name` / `size`（本 App 不移动文件）。
 
+### 增量更新
+
+向 `POST /api/jobs` 提交同一资源、同一 `target_cid`，并显式加上 `"incremental": true`。省略该字段仍按普通整包转存去重。增量不调用解锁接口：它复用加密缓存中的链接，递归扫描分享，把未接收的文件直接保存到 `target_cid`，不复制源目录。旧文件从目标目录移走也不会被重新接收。没有新增时任务成功，`received` 为空。
+
+- 必须有同一账号配置、资源和目标目录的已解锁链接及整包接收基线。系统用转存前后的目标目录和文件 SHA-1 确认实际落盘，不把 115 的整批成功标志视为逐文件回执。升级前没有逐文件记录的旧任务不会自动补基线；不要为补基线而重跑整包。
+- 新增文件之间同名、缺少 SHA-1 或目标列表不完整时，增量会停止，不发起接收。
+- 同一资源和目标已有进行中或待核对的任务时，增量提交返回 `duplicate: true`。扫描失败可重新提交；接收结果不明确时会保留为 `needs_review` 并阻止重发，即使重启也一样。
+
 ---
 
 ## 功能摘要
