@@ -13,6 +13,7 @@ PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9799
 KEY = (sys.argv[2] if len(sys.argv) > 2 else "mock-test-key").encode()
 CALLS = []
 AUTHED = set()      # install_ids that completed /auth/start (simulated scan)
+RECEIVED_CIDS = set()
 QR_POLLS = {}       # 115 qr uid -> poll count
 POINTS = {"m_cheap": 2, "m_pricey": 50, "m_owned": 0}
 
@@ -59,6 +60,8 @@ class H(BaseHTTPRequestHandler):
                     {"cid": "222", "n": "Extras"}]}})
             if u.path == "/share/receive":
                 if not self.headers.get("Cookie"): return self.send({"state": False, "error": "not logged in"})
+                form = urllib.parse.parse_qs(body.decode())
+                RECEIVED_CIDS.add(form.get("cid", [""])[0])
                 return self.send({"state": True})
 
         # Telegram Bot API (token in path)
@@ -77,6 +80,7 @@ class H(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(u.query); cid = q.get("cid", [""])[0]
             CALLS.append({"m": method, "p": u.path, "q": u.query, "cookie": bool(self.headers.get("Cookie"))})
             if not self.headers.get("Cookie"): return self.send({"state": False, "error": "not logged in"})
+            if cid not in RECEIVED_CIDS: return self.send({"state": True, "data": []})
             return self.send({"state": True, "data": [
                 {"fid": "9111", "cid": cid, "n": "Mock.Movie.2160p.mkv", "s": 64424509440},
                 {"cid": "9222", "pid": cid, "n": "Extras"},

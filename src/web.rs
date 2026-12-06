@@ -10,13 +10,13 @@ use argon2::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use rand::RngCore;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
@@ -61,28 +61,9 @@ pub fn router(engine: App) -> Router {
     Router::new()
         .merge(protected)
         .merge(machine)
-        .route(
-            "/",
-            get(|| async { Html(include_str!("../web/index.html")) }),
-        )
-        .route(
-            "/app.js",
-            get(|| async {
-                (
-                    [("content-type", "text/javascript; charset=utf-8")],
-                    include_str!("../web/app.js"),
-                )
-            }),
-        )
-        .route(
-            "/style.css",
-            get(|| async {
-                (
-                    [("content-type", "text/css; charset=utf-8")],
-                    include_str!("../web/style.css"),
-                )
-            }),
-        )
+        .route("/", get(index_html))
+        .route("/app.js", get(app_js))
+        .route("/style.css", get(style_css))
         .route(
             "/health",
             get(|| async { Json(json!({"status":"ok","version":env!("CARGO_PKG_VERSION")})) }),
@@ -96,7 +77,70 @@ pub fn router(engine: App) -> Router {
         .layer(TraceLayer::new_for_http())
         .with_state(engine)
 }
-const MACHINE_PATHS: &[&str] = &["/api/resources/search", "/api/jobs"];
+fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| raw.split(',').any(|part| part.trim() == etag))
+}
+fn static_asset(
+    headers: &HeaderMap,
+    content_type: &'static str,
+    body: &'static str,
+    etag_cell: &OnceLock<String>,
+) -> Response {
+    let etag = etag_cell.get_or_init(|| {
+        let digest = Sha256::digest(body.as_bytes());
+        format!("\"{}\"", hex::encode(&digest[..8]))
+    });
+    if etag_matches(headers, etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag.as_str()),
+                (header::CACHE_CONTROL, "private, no-cache"),
+            ],
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::ETAG, etag.as_str()),
+            (header::CACHE_CONTROL, "private, no-cache"),
+        ],
+        body,
+    )
+        .into_response()
+}
+async fn index_html(headers: HeaderMap) -> Response {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    static_asset(
+        &headers,
+        "text/html; charset=utf-8",
+        include_str!("../web/index.html"),
+        &ETAG,
+    )
+}
+async fn app_js(headers: HeaderMap) -> Response {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    static_asset(
+        &headers,
+        "text/javascript; charset=utf-8",
+        include_str!("../web/app.js"),
+        &ETAG,
+    )
+}
+async fn style_css(headers: HeaderMap) -> Response {
+    static ETAG: OnceLock<String> = OnceLock::new();
+    static_asset(
+        &headers,
+        "text/css; charset=utf-8",
+        include_str!("../web/style.css"),
+        &ETAG,
+    )
+}
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("authorization")?
@@ -129,7 +173,6 @@ async fn headers_and_csrf(request: Request, next: Next) -> Response {
     for (k, v) in [
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
-        ("cache-control", "no-store"),
         (
             "content-security-policy",
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
@@ -140,26 +183,28 @@ async fn headers_and_csrf(request: Request, next: Next) -> Response {
             HeaderValue::from_static(v),
         );
     }
+    if !response.headers().contains_key(header::CACHE_CONTROL) {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     response
 }
-fn session_token(headers: &HeaderMap) -> Option<String> {
+const MACHINE_PATHS: &[&str] = &["/api/resources/search", "/api/jobs"];
+fn session_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("cookie")?
         .to_str()
         .ok()?
         .split(';')
-        .find_map(|s| {
-            s.trim()
-                .strip_prefix("re0drive_session=")
-                .map(str::to_string)
-        })
+        .find_map(|s| s.trim().strip_prefix("re0drive_session="))
 }
 fn token_hash(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 async fn require_auth(State(app): State<App>, request: Request, next: Next) -> Result<Response> {
     let token = session_token(request.headers()).ok_or_else(AppError::unauthorized)?;
-    if token.len() != 64 || !app.store.valid_session(token_hash(&token)).await? {
+    if token.len() != 64 || !app.store.valid_session(token_hash(token)).await? {
         return Err(AppError::unauthorized());
     }
     Ok(next.run(request).await)
@@ -207,15 +252,38 @@ async fn token_revoke(State(app): State<App>) -> Result<Json<Value>> {
     Ok(Json(json!({"ok":true})))
 }
 /// Job as exposed over the API: without internal account and receipt data.
-fn public_job(job: &crate::models::Job) -> Value {
-    let mut v = json!(job);
-    if let Some(o) = v.as_object_mut() {
-        o.remove("account_key");
-        o.remove("file_history");
-    }
-    v
+#[derive(Serialize)]
+struct PublicJob<'a> {
+    id: &'a str,
+    resource: &'a Resource,
+    target_cid: &'a str,
+    max_points: i64,
+    subscription_id: &'a Option<String>,
+    status: &'a str,
+    message: &'a str,
+    created_at: i64,
+    updated_at: i64,
+    mode: &'a str,
+    incremental: bool,
+    received: &'a [crate::models::ReceivedItem],
 }
-fn public_jobs(jobs: &[crate::models::Job]) -> Vec<Value> {
+fn public_job(job: &crate::models::Job) -> PublicJob<'_> {
+    PublicJob {
+        id: &job.id,
+        resource: &job.resource,
+        target_cid: &job.target_cid,
+        max_points: job.max_points,
+        subscription_id: &job.subscription_id,
+        status: &job.status,
+        message: &job.message,
+        created_at: job.created_at,
+        updated_at: job.updated_at,
+        mode: &job.mode,
+        incremental: job.incremental,
+        received: &job.received,
+    }
+}
+fn public_jobs(jobs: &[crate::models::Job]) -> Vec<PublicJob<'_>> {
     jobs.iter().map(public_job).collect()
 }
 async fn job(State(app): State<App>, Path(id): Path<String>) -> Result<Json<Value>> {
@@ -232,7 +300,7 @@ async fn job(State(app): State<App>, Path(id): Path<String>) -> Result<Json<Valu
 async fn auth_status(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>> {
     let configured = app.store.admin().await?.is_some();
     let authenticated = if let Some(t) = session_token(&headers) {
-        t.len() == 64 && app.store.valid_session(token_hash(&t)).await?
+        t.len() == 64 && app.store.valid_session(token_hash(t)).await?
     } else {
         false
     };
@@ -349,7 +417,7 @@ async fn login(
 }
 async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
     if let Some(t) = session_token(&headers) {
-        app.store.delete_session(token_hash(&t)).await?;
+        app.store.delete_session(token_hash(t)).await?;
     }
     Ok((
         [(
@@ -361,7 +429,7 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response> 
         .into_response())
 }
 async fn settings(State(app): State<App>) -> Result<Json<Value>> {
-    Ok(Json(app.store.settings().await?.public()))
+    Ok(Json(app.store.settings_arc().await?.public()))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -475,21 +543,37 @@ async fn save_settings(
         s.set_cookie_115(v.cookie_115.trim().into());
     }
     app.store.save_settings(&s).await?;
+    app.settings_changed.notify_waiters();
+    app.wake.notify_one();
     app.store
         .activity("settings", "账号和默认规则已更新")
         .await?;
     Ok(Json(s.public()))
 }
-async fn dashboard(State(app): State<App>) -> Result<Json<Value>> {
-    let rules = app.store.subscriptions().await?;
-    let jobs = app.store.jobs().await?;
-    let logs = app.store.activities().await?;
-    let s = app.store.settings().await?;
-    let mut stats = app.store.job_stats().await?;
-    stats["subscriptions"] = json!(rules.iter().filter(|r| r.enabled).count());
-    Ok(Json(
-        json!({"settings":s.public(),"subscriptions":rules,"jobs":public_jobs(&jobs),"activity":logs,"stats":stats}),
-    ))
+#[derive(Serialize)]
+struct DashboardBody<'a> {
+    settings: Value,
+    subscriptions: &'a [Subscription],
+    jobs: Vec<PublicJob<'a>>,
+    activity: &'a [crate::models::Activity],
+    stats: crate::store::JobStats,
+}
+async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
+    let ver = app.store.dashboard_version();
+    let etag = format!("W/\"{ver}\"");
+    if etag_matches(&headers, &etag) {
+        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
+    }
+    let (rules, jobs, logs, stats) = app.store.dashboard_snapshot().await?;
+    let s = app.store.settings_arc().await?;
+    let body = DashboardBody {
+        settings: s.public(),
+        subscriptions: &rules,
+        jobs: public_jobs(&jobs),
+        activity: &logs,
+        stats,
+    };
+    Ok((StatusCode::OK, [(header::ETAG, etag)], Json(body)).into_response())
 }
 #[derive(Deserialize)]
 struct Search {
@@ -514,7 +598,7 @@ async fn search(State(app): State<App>, Json(v): Json<Search>) -> Result<Json<Va
     {
         return Err(AppError::bad("请填写片名或 TMDB ID，并选择电影/剧集"));
     }
-    let s = app.store.settings().await?;
+    let s = app.store.settings_arc().await?;
     // Interactive search is never filtered by a points cap; the caller chooses the version.
     let resources = app
         .providers
@@ -523,12 +607,11 @@ async fn search(State(app): State<App>, Json(v): Json<Search>) -> Result<Json<Va
     Ok(Json(json!({"mode":s.mode,"total":resources.len(),"resources":resources})))
 }
 async fn re0_status(State(app): State<App>) -> Result<Json<Value>> {
-    Ok(Json(
-        app.providers.status(&app.store.settings().await?).await?,
-    ))
+    let s = app.store.settings_arc().await?;
+    Ok(Json(app.providers.status(&s).await?))
 }
 async fn authorize(State(app): State<App>) -> Result<Json<Value>> {
-    let s = app.store.settings().await?;
+    let s = app.store.settings_arc().await?;
     if s.mode == "demo" {
         return Err(AppError::bad("请切换到中转 API 模式并配置签名密钥"));
     }
@@ -538,7 +621,7 @@ async fn checkin(State(app): State<App>) -> Result<Json<Value>> {
     Ok(Json(app.checkin().await?))
 }
 async fn cookie_status(State(app): State<App>) -> Result<Json<Value>> {
-    let s = app.store.settings().await?;
+    let s = app.store.settings_arc().await?;
     Ok(Json(json!({
         "status": s.cookie_status,
         "checked_at": s.cookie_checked_at,
@@ -549,13 +632,9 @@ async fn cookie_status(State(app): State<App>) -> Result<Json<Value>> {
 }
 async fn cookie_check(State(app): State<App>) -> Result<Json<Value>> {
     // Force a probe now (bypass the interval).
-    {
-        let _g = app.config_lock.lock().await;
-        let mut s = app.store.settings().await?;
-        s.cookie_checked_at = 0;
-        app.store.save_settings(&s).await?;
-    }
-    app.cookie_keepalive().await.map_err(|e| AppError::upstream(e.to_string()))?;
+    app.cookie_keepalive_force(true)
+        .await
+        .map_err(|e| AppError::upstream(e.to_string()))?;
     cookie_status(State(app)).await
 }
 async fn subscriptions(State(app): State<App>) -> Result<Json<Vec<Subscription>>> {
@@ -591,6 +670,7 @@ async fn save_subscription(
     v.last_result = "等待首次检查".into();
     v.candidates = vec![];
     app.store.save_subscription(&v).await?;
+    app.wake.notify_one();
     Ok(Json(v))
 }
 async fn update_subscription(
@@ -601,10 +681,8 @@ async fn update_subscription(
     validate_rule(&v)?;
     let old = app
         .store
-        .subscriptions()
+        .subscription(&id)
         .await?
-        .into_iter()
-        .find(|r| r.id == id)
         .ok_or_else(|| AppError::bad("订阅不存在"))?;
     v.id = id;
     v.last_run = old.last_run;
@@ -616,6 +694,9 @@ async fn update_subscription(
         old.next_run
     };
     app.store.save_subscription(&v).await?;
+    if v.enabled && v.next_run == 0 {
+        app.wake.notify_one();
+    }
     Ok(Json(v))
 }
 async fn delete_subscription(
@@ -628,16 +709,15 @@ async fn delete_subscription(
 async fn run_subscription(State(app): State<App>, Path(id): Path<String>) -> Result<Json<Value>> {
     let mut r = app
         .store
-        .subscriptions()
+        .subscription(&id)
         .await?
-        .into_iter()
-        .find(|r| r.id == id)
         .ok_or_else(|| AppError::bad("订阅不存在"))?;
     if !r.enabled {
         return Err(AppError::bad("请先启用订阅"));
     }
     r.next_run = 0;
     app.store.save_subscription(&r).await?;
+    app.wake.notify_one();
     Ok(Json(json!({"ok":true,"message":"已安排检查"})))
 }
 async fn jobs(State(app): State<App>) -> Result<Json<Value>> {
@@ -696,7 +776,7 @@ async fn retry_job(
     if job.status == "needs_review" && !v.reviewed {
         return Err(AppError::bad("请先核对积分和网盘中的结果"));
     }
-    let s = app.store.settings().await?;
+    let s = app.store.settings_arc().await?;
     if account_key(&s) != job.account_key {
         return Err(AppError::bad("原任务账号已变化，请重新搜索并创建任务"));
     }
@@ -704,11 +784,16 @@ async fn retry_job(
     job.message = "已安排重新处理".into();
     job.updated_at = crate::store::now();
     app.store.save_job(&job).await?;
+    app.wake.notify_one();
     Ok(Json(json!({"ok":true})))
 }
 
-async fn qr115_apps() -> Json<Value> {
-    Json(json!({"apps": crate::qrlogin::APPS_115.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>()}))
+async fn qr115_apps() -> impl IntoResponse {
+    static APPS_JSON: OnceLock<String> = OnceLock::new();
+    let body = APPS_JSON.get_or_init(|| {
+        json!({"apps": crate::qrlogin::APPS_115.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>()}).to_string()
+    });
+    ([(header::CONTENT_TYPE, "application/json")], body.as_str())
 }
 #[derive(Deserialize)]
 struct QrStart {

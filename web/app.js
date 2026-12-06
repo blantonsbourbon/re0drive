@@ -7,6 +7,7 @@ const state = {
   results: [],
   timer: null,
   refreshing: false,
+  dashboardEtag: null,
   selected: null,
   editing: null,
   authMode: "setup",
@@ -95,19 +96,26 @@ async function api(path, method = "GET", body) {
   if (!res.ok) throw new Error(data?.error || `请求失败（HTTP ${res.status}）`);
   return data;
 }
+const dateFmt = new Intl.DateTimeFormat("zh-CN", {
+  hour12: false,
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+});
 function time(ts) {
   if (!ts) return "等待首次检查";
   const d = Date.now() / 1000 - ts;
   if (d >= 0 && d < 60) return "刚刚";
   if (d > 0 && d < 3600) return `${Math.floor(d / 60)} 分钟前`;
   if (d < 0 && d > -3600) return `${Math.ceil(-d / 60)} 分钟后`;
-  return new Date(ts * 1000).toLocaleString("zh-CN", {
-    hour12: false,
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  return dateFmt.format(ts * 1000);
+}
+function updateTimestamps() {
+  for (const el of document.querySelectorAll("[data-ts]")) {
+    const ts = Number(el.dataset.ts);
+    el.textContent = time(ts);
+  }
 }
 const badge = (text, kind = "neutral") =>
   h("span", { class: `pill ${kind}` }, text);
@@ -155,6 +163,7 @@ $("#auth-dialog").addEventListener("cancel", (e) => e.preventDefault());
 async function showAuth() {
   clearInterval(state.timer);
   state.timer = null;
+  state.dashboardEtag = null;
   $$("dialog[open]").forEach((el) => {
     if (el.id !== "auth-dialog") el.close();
   });
@@ -260,7 +269,29 @@ async function refresh() {
   if (state.refreshing) return;
   state.refreshing = true;
   try {
-    const d = await api("/api/dashboard");
+    const headers = { Accept: "application/json" };
+    if (state.dashboardEtag) headers["If-None-Match"] = state.dashboardEtag;
+    const res = await fetch("/api/dashboard", {
+      method: "GET",
+      headers,
+      credentials: "same-origin",
+    });
+    if (res.status === 401) {
+      showAuth().catch(() => {});
+      throw new Error("请先登录");
+    }
+    if (res.status === 304) {
+      const sb = $(".server-badge");
+      if (sb.classList.contains("offline")) {
+        sb.classList.remove("offline");
+        sb.replaceChildren(h("i"), "服务已启动");
+      }
+      updateTimestamps();
+      return;
+    }
+    const d = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(d?.error || `请求失败（HTTP ${res.status}）`);
+    state.dashboardEtag = res.headers.get("etag");
     $(".server-badge").classList.remove("offline");
     $(".server-badge").replaceChildren(h("i"), "服务已启动");
     mode(d.settings);
@@ -291,6 +322,9 @@ async function start() {
     if (!document.hidden) refresh().catch(() => {});
   }, 5000);
 }
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && state.timer) refresh().catch(() => {});
+});
 function renderActivity(list) {
   $("#activity-list").replaceChildren(
     ...(list.length
@@ -311,7 +345,7 @@ function renderActivity(list) {
                 "div",
                 { class: "activity-text" },
                 h("strong", {}, a.message),
-                h("small", {}, time(a.created_at)),
+                h("small", { "data-ts": a.created_at || 0 }, time(a.created_at)),
               ),
             ),
           )
@@ -584,7 +618,15 @@ function renderSubs(list) {
               { class: "rule-status" },
               s.last_result || "等待首次检查",
               h("br"),
-              `${time(s.last_run)}${s.enabled ? ` · 下次 ${s.next_run ? time(s.next_run) : "即将"}` : ""}`,
+              h("span", { "data-ts": s.last_run || 0 }, time(s.last_run)),
+              s.enabled
+                ? [
+                    " · 下次 ",
+                    s.next_run
+                      ? h("span", { "data-ts": s.next_run }, time(s.next_run))
+                      : "即将",
+                  ]
+                : null,
             ),
             s.candidates?.length
               ? h(
@@ -670,7 +712,7 @@ function renderJobs(list) {
             h(
               "td",
               {},
-              time(j.updated_at),
+              h("span", { "data-ts": j.updated_at || 0 }, time(j.updated_at)),
               ["failed", "needs_review", "skipped"].includes(j.status)
                 ? button(
                     j.status === "needs_review" ? "核对后重试" : "重试",

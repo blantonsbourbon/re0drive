@@ -6,7 +6,11 @@ use hmac::{Hmac, Mac};
 use reqwest::{Client, Method, Response};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use url::Url;
 
 /// One entry of a 115 share (from `share/snap`).
@@ -60,15 +64,15 @@ impl Providers {
                 .user_agent("RE0Drive/0.1")
                 .build()
                 .expect("HTTP client"),
-            share_base,
-            tmdb_base,
+            share_base: share_base.trim_end_matches('/').into(),
+            tmdb_base: tmdb_base.trim_end_matches('/').into(),
             qr_base: "https://qrcodeapi.115.com".into(),
             resolve_delay: Duration::from_millis(1500),
             gateway_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
     pub fn with_qr_base(mut self, qr_base: String) -> Self {
-        self.qr_base = qr_base;
+        self.qr_base = qr_base.trim_end_matches('/').into();
         self
     }
     pub async fn gateway(
@@ -243,10 +247,7 @@ impl Providers {
             }
             let response = self
                 .http
-                .get(format!(
-                    "{}/3/search/{media_type}",
-                    self.tmdb_base.trim_end_matches('/')
-                ))
+                .get(format!("{}/3/search/{media_type}", self.tmdb_base))
                 .query(&[
                     ("api_key", s.tmdb_api_key.as_str()),
                     ("query", query),
@@ -264,40 +265,63 @@ impl Providers {
                 }
             }
         }
-        let mut tasks = tokio::task::JoinSet::new();
-        for id in ids {
-            let p = self.clone();
-            let s = s.clone();
-            let ty = media_type.to_string();
-            tasks.spawn(async move {
-                let v = p
-                    .gateway(&s, Method::GET, &format!("/api/resources/{ty}/{id}"), None)
-                    .await?;
-                let mut resources = normalize_resources(&v);
-                for r in &mut resources {
-                    r.tmdb_id = id.clone();
-                    r.media_type = ty.clone();
-                }
-                Ok::<_, AppError>(resources)
-            });
-        }
         let mut result = vec![];
-        let mut seen = BTreeSet::new();
-        while let Some(res) = tasks.join_next().await {
-            for item in res.map_err(|_| AppError::upstream("资源查询任务失败"))?? {
-                if seen.insert(item.slug.clone()) {
-                    result.push(item);
+        if ids.len() == 1 {
+            let id = &ids[0];
+            let v = self
+                .gateway(s, Method::GET, &format!("/api/resources/{media_type}/{id}"), None)
+                .await?;
+            let mut resources = normalize_resources(&v);
+            let mut seen = HashSet::with_capacity(resources.len());
+            for mut r in resources.drain(..) {
+                if seen.insert(r.slug.clone()) {
+                    r.tmdb_id = id.clone();
+                    r.media_type = media_type.to_string();
+                    result.push(r);
+                }
+            }
+        } else if !ids.is_empty() {
+            let shared = Arc::new(s.clone());
+            let mut tasks = tokio::task::JoinSet::new();
+            for id in ids {
+                let p = self.clone();
+                let s = shared.clone();
+                let ty = media_type.to_string();
+                tasks.spawn(async move {
+                    let v = p
+                        .gateway(&s, Method::GET, &format!("/api/resources/{ty}/{id}"), None)
+                        .await?;
+                    let mut resources = normalize_resources(&v);
+                    for r in &mut resources {
+                        r.tmdb_id = id.clone();
+                        r.media_type = ty.clone();
+                    }
+                    Ok::<_, AppError>(resources)
+                });
+            }
+            let mut seen = HashSet::new();
+            while let Some(res) = tasks.join_next().await {
+                for item in res.map_err(|_| AppError::upstream("资源查询任务失败"))?? {
+                    if seen.insert(item.slug.clone()) {
+                        result.push(item);
+                    }
                 }
             }
         }
         // Empty relay result stays an explicit empty list (never substitute demo / third-party data).
-        result.sort_by_key(|r| {
+        result.sort_by(|a, b| {
             (
-                !r.selectable,
-                !r.is_unlocked,
-                r.unlock_points.unwrap_or(i64::MAX),
-                r.title.clone(),
+                !a.selectable,
+                !a.is_unlocked,
+                a.unlock_points.unwrap_or(i64::MAX),
+                a.title.as_str(),
             )
+                .cmp(&(
+                    !b.selectable,
+                    !b.is_unlocked,
+                    b.unlock_points.unwrap_or(i64::MAX),
+                    b.title.as_str(),
+                ))
         });
         Ok(result)
     }
@@ -366,8 +390,8 @@ impl Providers {
     }
     pub(crate) async fn share_files(&self, share: &(String, String), mut entries: Vec<ShareEntry>) -> Result<Vec<ShareEntry>> {
         let mut budget = 120;
-        let mut dirs = BTreeSet::new();
-        let mut ids = BTreeSet::new();
+        let mut dirs = HashSet::new();
+        let mut ids = HashSet::new();
         let mut files = Vec::new();
         while let Some(entry) = entries.pop() {
             if entry.is_dir {
@@ -384,13 +408,13 @@ impl Providers {
         Ok(files)
     }
     async fn share_dir(&self, (share_code, receive_code): &(String, String), cid: &str, budget: &mut usize) -> Result<Vec<ShareEntry>> {
-        let mut seen = BTreeSet::new();
+        let mut seen = HashSet::new();
         let mut entries: Vec<ShareEntry> = vec![];
         let mut offset = 0usize;
         let mut expected = None;
+        let url = format!("{}/share/snap", self.share_base);
         while *budget > 0 {
             *budget -= 1;
-            let url = format!("{}/share/snap", self.share_base.trim_end_matches('/'));
             let response = self
                 .http
                 .get(&url)
@@ -473,10 +497,7 @@ impl Providers {
         let ids = entries.iter().map(|entry| entry.id.as_str()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(",");
         let response = self
             .http
-            .post(format!(
-                "{}/share/receive",
-                self.share_base.trim_end_matches('/')
-            ))
+            .post(format!("{}/share/receive", self.share_base))
             .header("Cookie", &s.cookie_115)
             .header("Referer", &self.share_base)
             .form(&[
@@ -511,7 +532,7 @@ impl Providers {
     async fn list_115_files(&self, s: &Settings, cid: &str, limit: usize, complete: bool) -> Result<Vec<Value>> {
         let response = self
             .http
-            .get(format!("{}/files", self.share_base.trim_end_matches('/')))
+            .get(format!("{}/files", self.share_base))
             .header("Cookie", &s.cookie_115)
             .header("Referer", &self.share_base)
             .query(&[
@@ -562,30 +583,47 @@ impl Providers {
             }
             return Ok(out);
         }
-        let old: BTreeSet<_> = before.iter().map(local_entry_id).collect();
-        let mut entry_names = std::collections::BTreeMap::<_, usize>::new();
-        for e in entries { *entry_names.entry((e.is_dir, e.name.as_str())).or_default() += 1; }
+        let old: HashSet<_> = before.iter().map(local_entry_id).collect();
+        let mut entry_names = HashMap::<(bool, &str), usize>::new();
+        for e in entries {
+            *entry_names.entry((e.is_dir, e.name.as_str())).or_default() += 1;
+        }
         for attempt in 0..3 {
             if attempt > 0 {
                 tokio::time::sleep(self.resolve_delay).await;
             }
             let listing = self.receive_snapshot(s, target_cid).await?;
+            let mut by_key = HashMap::<(bool, String), Vec<(String, String, i64)>>::new();
+            for item in &listing {
+                let (is_dir, id) = local_entry_id(item);
+                if id == "0" || !crate::models::valid_cid(&id) || old.contains(&(is_dir, id.clone())) {
+                    continue;
+                }
+                let name = text(item, &["n", "file_name", "name"]);
+                if name.is_empty() {
+                    continue;
+                }
+                let sha1 = file_hash(item);
+                let size = item
+                    .get("s")
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .unwrap_or(0);
+                by_key.entry((is_dir, name)).or_default().push((id, sha1, size));
+            }
             for (r, entry) in out.iter_mut().zip(entries) {
                 r.local_id.clear();
                 if r.name.is_empty() || entry_names[&(r.is_dir, entry.name.as_str())] != 1 {
                     continue;
                 }
-                let mut candidates = listing.iter().filter(|item| {
-                    let (is_dir, id) = local_entry_id(item);
-                    is_dir == r.is_dir && id != "0" && crate::models::valid_cid(&id)
-                        && !old.contains(&(is_dir, id))
-                        && text(item, &["n", "file_name", "name"]) == r.name
-                        && (entry.sha1.is_empty() || file_hash(item) == entry.sha1)
-                });
-                if let (Some(item), None) = (candidates.next(), candidates.next()) {
-                    r.local_id = local_entry_id(item).1;
-                    if r.size == 0 {
-                        r.size = item.get("s").and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(0);
+                if let Some(cands) = by_key.get(&(r.is_dir, r.name.clone())) {
+                    let mut matches = cands
+                        .iter()
+                        .filter(|(_, sha1, _)| entry.sha1.is_empty() || *sha1 == entry.sha1);
+                    if let (Some((id, _, size)), None) = (matches.next(), matches.next()) {
+                        r.local_id = id.clone();
+                        if r.size == 0 {
+                            r.size = *size;
+                        }
                     }
                 }
             }
@@ -605,18 +643,31 @@ impl Providers {
         if roots.iter().any(|item| item.local_id.is_empty()) || files.iter().any(|file| file.sha1.is_empty()) {
             return Ok(false);
         }
-        let mut expected = std::collections::BTreeMap::<_, usize>::new();
-        for file in files { *expected.entry(file.sha1.as_str()).or_default() += 1; }
+        let mut expected = HashMap::<&str, usize>::new();
+        let mut file_sha1 = HashMap::<&str, &str>::with_capacity(files.len());
+        for file in files {
+            *expected.entry(file.sha1.as_str()).or_default() += 1;
+            file_sha1.insert(file.id.as_str(), file.sha1.as_str());
+        }
+        let mut remaining = files.len();
         // Root file hashes were checked by resolve_received. Count only independently seen IDs.
         for root in roots.iter().filter(|item| !item.is_dir) {
-            let Some(count) = files.iter().find(|file| file.id == root.share_id)
-                .and_then(|file| expected.get_mut(file.sha1.as_str())) else { return Ok(false) };
+            let Some(sha1) = file_sha1.get(root.share_id.as_str()) else {
+                return Ok(false);
+            };
+            let Some(count) = expected.get_mut(sha1) else {
+                return Ok(false);
+            };
+            if *count == 0 {
+                return Ok(false);
+            }
             *count -= 1;
+            remaining -= 1;
         }
         let mut dirs: Vec<_> = roots.iter().filter(|item| item.is_dir).map(|item| item.local_id.clone()).collect();
-        let mut seen = BTreeSet::new();
-        let mut seen_files: BTreeSet<_> = roots.iter().filter(|item| !item.is_dir).map(|item| item.local_id.clone()).collect();
-        while expected.values().any(|&count| count > 0) {
+        let mut seen = HashSet::new();
+        let mut seen_files: HashSet<_> = roots.iter().filter(|item| !item.is_dir).map(|item| item.local_id.clone()).collect();
+        while remaining > 0 {
             let Some(cid) = dirs.pop() else { return Ok(false) };
             if seen.len() == 120 || !seen.insert(cid.clone()) { return Ok(false); }
             for item in self.receive_snapshot(s, &cid).await? {
@@ -626,7 +677,10 @@ impl Providers {
                     dirs.push(id);
                 } else if seen_files.insert(id) {
                     if let Some(count) = expected.get_mut(file_hash(&item).as_str()) {
-                        *count = count.saturating_sub(1);
+                        if *count > 0 {
+                            *count -= 1;
+                            remaining -= 1;
+                        }
                     }
                 }
             }
@@ -699,9 +753,12 @@ pub fn valid_slug(s: &str) -> bool {
 pub fn parse_115_share(raw: &str) -> Result<(String, String)> {
     let u = Url::parse(raw).map_err(|_| AppError::bad("115 分享地址无效"))?;
     let host = u.host_str().unwrap_or("");
-    if !["115.com", "115cdn.com", "anxia.com"]
-        .iter()
-        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    if !["115.com", "115cdn.com", "anxia.com"].iter().any(|d| {
+        host == *d
+            || (host.len() > d.len()
+                && host.ends_with(d)
+                && host.as_bytes()[host.len() - d.len() - 1] == b'.')
+    })
         || !matches!(u.scheme(), "https" | "http")
         || !u.username().is_empty()
         || u.password().is_some()
@@ -772,12 +829,23 @@ fn raw(v: &Value, keys: &[&str]) -> Value {
         .unwrap_or(Value::Null)
 }
 fn flat(v: &Value) -> String {
+    use std::fmt::Write;
     match v {
-        Value::Array(a) => a
-            .iter()
-            .map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string()))
-            .collect::<Vec<_>>()
-            .join(" / "),
+        Value::Array(a) => {
+            let mut out = String::new();
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" / ");
+                }
+                match x {
+                    Value::String(s) => out.push_str(s),
+                    other => {
+                        let _ = write!(out, "{other}");
+                    }
+                }
+            }
+            out
+        }
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
         other => other.to_string(),
@@ -805,7 +873,7 @@ pub fn normalize_resources(v: &Value) -> Vec<Resource> {
             if let Ok(u) = Url::parse(&source_url) {
                 slug = u
                     .path_segments()
-                    .and_then(|s| s.filter(|v| !v.is_empty()).next_back())
+                    .and_then(|mut s| s.rfind(|v| !v.is_empty()))
                     .unwrap_or("")
                     .into();
             }
@@ -833,7 +901,7 @@ pub fn normalize_resources(v: &Value) -> Vec<Resource> {
                 quality = flat(&video_resolution);
             }
             out.push(Resource {
-                slug: slug.clone(),
+                slug,
                 title: text(v, &["title", "name", "resource_title", "file_name"]),
                 selectable: provider == "115",
                 provider,
@@ -857,8 +925,9 @@ pub fn normalize_resources(v: &Value) -> Vec<Resource> {
         }
         for (k, item) in map {
             if item.is_object() || item.is_array() {
-                let key = k.to_lowercase();
-                let next = PAN_KEYS.iter().find(|p| key == **p || (**p == "115" && key.contains("115")));
+                let next = PAN_KEYS
+                    .iter()
+                    .find(|p| k.eq_ignore_ascii_case(p) || (**p == "115" && k.contains("115")));
                 walk(item, next.copied().unwrap_or(hint), out, depth + 1);
             }
         }
@@ -868,14 +937,19 @@ pub fn normalize_resources(v: &Value) -> Vec<Resource> {
     result
 }
 pub(crate) async fn read_json(mut response: Response, label: &str) -> Result<Value> {
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
     let status = response.status();
-    let mut bytes = vec![];
+    if response.content_length().is_some_and(|n| n > MAX_BYTES as u64) {
+        return Err(AppError::upstream(format!("{label} 响应过大")));
+    }
+    let cap = response.content_length().map(|n| n as usize).unwrap_or(0).min(MAX_BYTES);
+    let mut bytes = Vec::with_capacity(cap);
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| AppError::upstream(format!("{label} 响应读取失败")))?
     {
-        if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+        if bytes.len() + chunk.len() > MAX_BYTES {
             return Err(AppError::upstream(format!("{label} 响应过大")));
         }
         bytes.extend_from_slice(&chunk);
@@ -943,4 +1017,114 @@ pub fn demo_resources(query: &str, media_type: &str) -> Vec<Resource> {
         origin: "relay".into(),
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, extract::Query, routing::get};
+    use std::collections::HashMap as StdHashMap;
+
+    #[tokio::test]
+    async fn resolve_received_and_confirm_contents_handle_many_items_and_duplicate_hashes() {
+        let dup_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let uniq_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let mut entries = Vec::new();
+        let mut folder_items = Vec::new();
+        let mut root_listing = Vec::new();
+
+        // Pre-existing file with identical name & sha1 in target folder (must be ignored via `before`).
+        let pre_existing = json!({"fid":"999","n":"ep01.mkv","sha":dup_sha,"s":100});
+        root_listing.push(pre_existing.clone());
+
+        // 30 root files (2 with identical sha1) + 1 folder containing 20 files (including duplicate sha1).
+        for i in 1..=30usize {
+            let sha = if i <= 2 { dup_sha.to_string() } else { format!("{i:040x}") };
+            let name = format!("root-{i:02}.mkv");
+            entries.push(ShareEntry {
+                id: format!("{i}"),
+                name: name.clone(),
+                is_dir: false,
+                size: 100 + i as i64,
+                sha1: sha.clone(),
+            });
+            root_listing.push(json!({"fid":format!("{}", 1000 + i),"n":name,"sha":sha,"s":100 + i}));
+        }
+        entries.push(ShareEntry {
+            id: "500".into(),
+            name: "Season".into(),
+            is_dir: true,
+            size: 0,
+            sha1: String::new(),
+        });
+        root_listing.push(json!({"cid":"2500","n":"Season"}));
+
+        let mut all_files: Vec<ShareEntry> = entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .cloned()
+            .collect();
+        for i in 1..=20usize {
+            let sha = if i == 1 { dup_sha } else { uniq_sha }.to_string();
+            let name = format!("ep{i:02}.mkv");
+            all_files.push(ShareEntry {
+                id: format!("{}", 600 + i),
+                name: name.clone(),
+                is_dir: false,
+                size: 200,
+                sha1: sha.clone(),
+            });
+            folder_items.push(json!({"fid":format!("{}", 3000 + i),"n":name,"sha":sha,"s":200}));
+        }
+
+        let app = Router::new().route(
+            "/files",
+            get(move |Query(q): Query<StdHashMap<String, String>>| {
+                let root_listing = root_listing.clone();
+                let folder_items = folder_items.clone();
+                async move {
+                    let data = match q.get("cid").map(String::as_str) {
+                        Some("2500") => folder_items,
+                        _ => root_listing,
+                    };
+                    axum::Json(json!({"state":true,"data":data}))
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let srv = tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let mut p = Providers::with_share_base(base);
+        p.resolve_delay = Duration::ZERO;
+        let s = Settings {
+            mode: "gateway".into(),
+            cookie_115: "UID=1".into(),
+            ..Default::default()
+        };
+
+        let resolved = p
+            .resolve_received(&s, &entries, "42", &[pre_existing])
+            .await
+            .unwrap();
+        assert_eq!(resolved.len(), 31);
+        assert!(resolved.iter().all(|r| !r.local_id.is_empty()));
+        assert_eq!(resolved.last().unwrap().local_id, "2500");
+
+        assert!(p.confirm_contents(&s, &resolved, &all_files).await.unwrap());
+
+        // Missing one expected duplicate hash must fail confirmation.
+        let mut extra = all_files.clone();
+        extra.push(ShareEntry {
+            id: "9999".into(),
+            name: "missing.mkv".into(),
+            is_dir: false,
+            size: 1,
+            sha1: dup_sha.into(),
+        });
+        assert!(!p.confirm_contents(&s, &resolved, &extra).await.unwrap());
+
+        srv.abort();
+    }
 }

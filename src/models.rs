@@ -68,10 +68,19 @@ impl Settings {
     }
     /// Parsed Telegram allowlist (ignores blanks / non-numeric entries).
     pub fn tg_allowlist(&self) -> Vec<i64> {
+        self.tg_allowlist_iter().collect()
+    }
+    pub(crate) fn tg_allowlist_iter(&self) -> impl Iterator<Item = i64> + '_ {
         self.tg_allowed_chats
             .split([',', ' ', '\n'])
             .filter_map(|v| v.trim().parse().ok())
-            .collect()
+    }
+    pub(crate) fn has_tg_allowlist(&self) -> bool {
+        self.tg_allowlist_iter().next().is_some()
+    }
+    pub(crate) fn tg_allows(&self, chat_id: i64, user_id: Option<i64>) -> bool {
+        self.tg_allowlist_iter()
+            .any(|id| id == chat_id || user_id == Some(id))
     }
     pub fn public(&self) -> serde_json::Value {
         serde_json::json!({"mode":self.mode,"re0_base_url":self.re0_base_url,"install_id":self.install_id,"default_target_cid":self.default_target_cid,"default_max_points":self.default_max_points,"checkin_enabled":self.checkin_enabled,"has_re0_secret":!self.re0_shared_secret.is_empty(),"has_tmdb_key":!self.tmdb_api_key.is_empty(),"has_115_cookie":!self.cookie_115.is_empty(),"last_checkin_day":self.last_checkin_day,
@@ -126,26 +135,51 @@ fn relay_origin() -> String {
 fn yes() -> bool {
     true
 }
+fn push_json_value(out: &mut String, v: &serde_json::Value) {
+    use std::fmt::Write;
+    match v {
+        serde_json::Value::Array(a) => {
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                match x {
+                    serde_json::Value::String(s) => out.push_str(s),
+                    serde_json::Value::Null => {}
+                    other => {
+                        let _ = write!(out, "{other}");
+                    }
+                }
+            }
+        }
+        serde_json::Value::Null => {}
+        serde_json::Value::String(s) => out.push_str(s),
+        other => {
+            let _ = write!(out, "{other}");
+        }
+    }
+}
+
 impl Resource {
     /// Text used for keyword / quality matching: title + all descriptive fields.
     pub fn match_text(&self) -> String {
-        let flat = |v: &serde_json::Value| match v {
-            serde_json::Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>().join(" "),
-            serde_json::Value::Null => String::new(),
-            serde_json::Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        format!(
-            "{} {} {} {} {} {} {}",
-            self.title,
-            self.quality,
-            flat(&self.video_resolution),
-            flat(&self.source),
-            flat(&self.subtitle_language),
-            flat(&self.subtitle_type),
-            self.remark
-        )
-        .to_lowercase()
+        let cap = self.title.len() + self.quality.len() + self.remark.len() + 64;
+        let mut buf = String::with_capacity(cap);
+        buf.push_str(&self.title);
+        buf.push(' ');
+        buf.push_str(&self.quality);
+        for v in [
+            &self.video_resolution,
+            &self.source,
+            &self.subtitle_language,
+            &self.subtitle_type,
+        ] {
+            buf.push(' ');
+            push_json_value(&mut buf, v);
+        }
+        buf.push(' ');
+        buf.push_str(&self.remark);
+        buf.to_lowercase()
     }
 }
 
@@ -208,8 +242,14 @@ impl Default for Subscription {
         }
     }
 }
-impl Subscription {
-    pub fn matches(&self, r: &Resource) -> bool {
+pub(crate) struct SubscriptionMatcher {
+    max_points: i64,
+    quality: String,
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+impl SubscriptionMatcher {
+    pub(crate) fn matches(&self, r: &Resource) -> bool {
         if r.provider != "115" || !r.selectable {
             return false;
         }
@@ -217,9 +257,15 @@ impl Subscription {
             return false;
         }
         let text = r.match_text();
-        if !self.quality.is_empty() && !text.contains(&self.quality.to_lowercase()) {
+        if !self.quality.is_empty() && !text.contains(&self.quality) {
             return false;
         }
+        self.include.iter().all(|v| text.contains(v))
+            && !self.exclude.iter().any(|v| text.contains(v))
+    }
+}
+impl Subscription {
+    pub(crate) fn matcher(&self) -> SubscriptionMatcher {
         let keywords = |s: &str| {
             s.split([',', '，', '\n'])
                 .map(str::trim)
@@ -227,12 +273,15 @@ impl Subscription {
                 .map(str::to_lowercase)
                 .collect::<Vec<_>>()
         };
-        keywords(&self.include_keywords)
-            .iter()
-            .all(|v| text.contains(v))
-            && !keywords(&self.exclude_keywords)
-                .iter()
-                .any(|v| text.contains(v))
+        SubscriptionMatcher {
+            max_points: self.max_points,
+            quality: self.quality.to_lowercase(),
+            include: keywords(&self.include_keywords),
+            exclude: keywords(&self.exclude_keywords),
+        }
+    }
+    pub fn matches(&self, r: &Resource) -> bool {
+        self.matcher().matches(r)
     }
 }
 
@@ -288,11 +337,26 @@ pub fn valid_media_type(value: &str) -> bool {
 
 impl Default for Resource {
     fn default() -> Self {
-        serde_json::from_value(serde_json::json!({
-            "slug": "", "title": "", "provider": "115", "source_url": "",
-            "unlock_points": null, "is_unlocked": false, "quality": "", "size": "",
-            "tmdb_id": "", "media_type": ""
-        }))
-        .expect("default resource")
+        Self {
+            slug: String::new(),
+            title: String::new(),
+            provider: "115".into(),
+            source_url: String::new(),
+            unlock_points: None,
+            is_unlocked: false,
+            quality: String::new(),
+            size: String::new(),
+            tmdb_id: String::new(),
+            media_type: String::new(),
+            pan_type: String::new(),
+            selectable: true,
+            share_size: serde_json::Value::Null,
+            video_resolution: serde_json::Value::Null,
+            source: serde_json::Value::Null,
+            subtitle_language: serde_json::Value::Null,
+            subtitle_type: serde_json::Value::Null,
+            remark: String::new(),
+            origin: relay_origin(),
+        }
     }
 }

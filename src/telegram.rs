@@ -34,6 +34,7 @@ struct State {
     bot_token: String,
     offset: i64,
     pending: HashMap<String, Pending>,
+    job_chats: HashMap<String, (i64, i64)>,
 }
 
 pub struct Telegram {
@@ -45,6 +46,7 @@ pub struct Telegram {
 
 impl Default for Telegram {
     fn default() -> Self {
+        let base = std::env::var("RE0DRIVE_TG_BASE_URL").unwrap_or_else(|_| TG_API.into());
         Self {
             http: Client::builder()
                 .connect_timeout(Duration::from_secs(8))
@@ -52,7 +54,7 @@ impl Default for Telegram {
                 .build()
                 .expect("tg client"),
             state: Mutex::new(State::default()),
-            base: std::env::var("RE0DRIVE_TG_BASE_URL").unwrap_or_else(|_| TG_API.into()),
+            base: base.trim_end_matches('/').into(),
         }
     }
 }
@@ -60,7 +62,7 @@ impl Default for Telegram {
 impl Telegram {
     pub fn with_base(base: String) -> Self {
         Self {
-            base,
+            base: base.trim_end_matches('/').into(),
             ..Default::default()
         }
     }
@@ -74,14 +76,14 @@ impl Engine {
 
 /// Best-effort broadcast to every allowlisted chat. No-op when the bot is disabled.
 pub async fn notify_all(engine: &Engine, html: &str) {
-    let s = match engine.store.settings().await {
+    let s = match engine.store.settings_arc().await {
         Ok(s) => s,
         Err(_) => return,
     };
     if !s.tg_enabled || s.tg_bot_token.is_empty() {
         return;
     }
-    for chat in s.tg_allowlist() {
+    for chat in s.tg_allowlist_iter() {
         let _ = engine
             .tg
             .send_html(&s.tg_bot_token, chat, html, None)
@@ -91,7 +93,7 @@ pub async fn notify_all(engine: &Engine, html: &str) {
 
 /// Notify a single chat about a finished job.
 pub async fn notify_job(engine: &Engine, chat_id: Option<i64>, job_id: &str, status: &str, message: &str, title: &str) {
-    let s = match engine.store.settings().await {
+    let s = match engine.store.settings_arc().await {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -105,18 +107,21 @@ pub async fn notify_job(engine: &Engine, chat_id: Option<i64>, job_id: &str, sta
         esc(message),
         esc(job_id)
     );
-    let chats: Vec<i64> = match chat_id {
-        Some(c) if s.tg_allowlist().contains(&c) => vec![c],
-        _ => s.tg_allowlist(),
-    };
-    for c in chats {
-        let _ = engine.tg.send_html(&s.tg_bot_token, c, &text, None).await;
+    match chat_id {
+        Some(c) if s.tg_allows(c, None) => {
+            let _ = engine.tg.send_html(&s.tg_bot_token, c, &text, None).await;
+        }
+        _ => {
+            for c in s.tg_allowlist_iter() {
+                let _ = engine.tg.send_html(&s.tg_bot_token, c, &text, None).await;
+            }
+        }
     }
 }
 
 impl Telegram {
     async fn api(&self, token: &str, method: &str, body: Option<Value>) -> Result<Value, String> {
-        let url = format!("{}/bot{}/{}", self.base.trim_end_matches('/'), token, method);
+        let url = format!("{}/bot{}/{}", self.base, token, method);
         let mut req = self.http.post(&url);
         if method != "getUpdates" {
             req = req.timeout(Duration::from_secs(10));
@@ -169,8 +174,8 @@ impl Telegram {
 
     /// One long-poll iteration. Safe to call repeatedly from the engine loop.
     pub async fn poll_once(&self, engine: &Engine) -> anyhow::Result<()> {
-        let s = engine.store.settings().await?;
-        if !s.tg_enabled || s.tg_bot_token.is_empty() || s.tg_allowlist().is_empty() {
+        let s = engine.store.settings_arc().await?;
+        if !s.tg_enabled || s.tg_bot_token.is_empty() || !s.has_tg_allowlist() {
             return Ok(());
         }
         let offset = {
@@ -179,8 +184,11 @@ impl Telegram {
                 st.bot_token = s.tg_bot_token.clone();
                 st.offset = 0;
                 st.pending.clear();
+                st.job_chats.clear();
             }
-            st.pending.retain(|_, p| p.created >= now() - PENDING_TTL_SECS);
+            let cutoff = now() - PENDING_TTL_SECS;
+            st.pending.retain(|_, p| p.created >= cutoff);
+            st.job_chats.retain(|_, &mut (_, created)| created >= cutoff);
             st.offset
         };
         let result = match self
@@ -200,7 +208,7 @@ impl Telegram {
         };
         let updates = result.as_array().cloned().unwrap_or_default();
         for u in updates {
-            let current = engine.store.settings().await?;
+            let current = engine.store.settings_arc().await?;
             if !current.tg_enabled || current.tg_bot_token != s.tg_bot_token {
                 return Ok(());
             }
@@ -208,7 +216,9 @@ impl Telegram {
             {
                 let mut st = self.state.lock().unwrap();
                 st.offset = st.offset.max(update_id.saturating_add(1));
-                st.pending.retain(|_, p| p.created >= now() - PENDING_TTL_SECS);
+                let cutoff = now() - PENDING_TTL_SECS;
+                st.pending.retain(|_, p| p.created >= cutoff);
+                st.job_chats.retain(|_, &mut (_, created)| created >= cutoff);
             }
             if let Some(cb) = u.get("callback_query") {
                 self.handle_callback(engine, &current, cb).await;
@@ -220,8 +230,67 @@ impl Telegram {
     }
 
     fn allowed(s: &Settings, chat_id: i64, user_id: Option<i64>) -> bool {
-        let list = s.tg_allowlist();
-        list.contains(&chat_id) || user_id.is_some_and(|u| list.contains(&u))
+        s.tg_allows(chat_id, user_id)
+    }
+
+    async fn search_and_reply(
+        &self,
+        engine: &Engine,
+        s: &Settings,
+        chat_id: i64,
+        user_id: Option<i64>,
+        query: &str,
+        media: &str,
+    ) {
+        if query.is_empty() {
+            let _ = self
+                .send_html(&s.tg_bot_token, chat_id, "用法：/search 片名 或 /movie 550", None)
+                .await;
+            return;
+        }
+        let _ = self
+            .send_html(
+                &s.tg_bot_token,
+                chat_id,
+                &format!("🔍 正在搜索 <b>{}</b>…", esc(query)),
+                None,
+            )
+            .await;
+        let settings = match engine.store.settings_arc().await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self
+                    .send_html(&s.tg_bot_token, chat_id, &format!("配置读取失败：{}", esc(&e.to_string())), None)
+                    .await;
+                return;
+            }
+        };
+        if !settings.tg_enabled
+            || settings.tg_bot_token != s.tg_bot_token
+            || !Self::allowed(&settings, chat_id, user_id)
+        {
+            return;
+        }
+        let resources = match engine
+            .providers
+            .search_with(&settings, query, None, media)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self
+                    .send_html(&s.tg_bot_token, chat_id, &format!("搜索失败：{}", esc(&e.message)), None)
+                    .await;
+                return;
+            }
+        };
+        if resources.is_empty() {
+            let _ = self
+                .send_html(&s.tg_bot_token, chat_id, "未找到资源。", None)
+                .await;
+            return;
+        }
+        let _ = self.send_results(&settings, chat_id, &resources).await;
     }
 
     async fn handle_message(&self, engine: &Engine, s: &Settings, msg: &Value) {
@@ -234,8 +303,7 @@ impl Telegram {
             .get("text")
             .and_then(Value::as_str)
             .unwrap_or("")
-            .trim()
-            .to_string();
+            .trim();
         if text.is_empty() {
             return;
         }
@@ -250,8 +318,8 @@ impl Telegram {
                 .await;
             return;
         }
-        let (cmd, rest) = split_cmd(&text);
-        match cmd.as_str() {
+        let (cmd, rest) = split_cmd(text);
+        match cmd {
             "/start" | "/help" => {
                 let _ = self
                     .send_html(
@@ -270,61 +338,7 @@ impl Telegram {
             }
             "/search" | "/s" | "/movie" | "/tv" => {
                 let media = if cmd == "/tv" { "tv" } else { "movie" };
-                if rest.is_empty() {
-                    let _ = self
-                        .send_html(&s.tg_bot_token, chat_id, "用法：/search 片名 或 /movie 550", None)
-                        .await;
-                    return;
-                }
-                let _ = self
-                    .send_html(
-                        &s.tg_bot_token,
-                        chat_id,
-                        &format!("🔍 正在搜索 <b>{}</b>…", esc(&rest)),
-                        None,
-                    )
-                    .await;
-                let settings = match engine.store.settings().await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = self
-                            .send_html(&s.tg_bot_token, chat_id, &format!("配置读取失败：{}", esc(&e.to_string())), None)
-                            .await;
-                        return;
-                    }
-                };
-                if !settings.tg_enabled
-                    || settings.tg_bot_token != s.tg_bot_token
-                    || !Self::allowed(&settings, chat_id, user_id)
-                {
-                    return;
-                }
-                let resources = match engine
-                    .providers
-                    .search_with(&settings, &rest, None, media)
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = self
-                            .send_html(&s.tg_bot_token, chat_id, &format!("搜索失败：{}", esc(&e.message)), None)
-                            .await;
-                        return;
-                    }
-                };
-                if resources.is_empty() {
-                    let _ = self
-                        .send_html(
-                            &s.tg_bot_token,
-                            chat_id,
-                            "未找到资源。",
-                            None,
-                        )
-                        .await;
-                    return;
-                }
-                let _ = self
-                    .send_results(&settings, chat_id, &resources)
+                self.search_and_reply(engine, s, chat_id, user_id, rest, media)
                     .await;
             }
             "/checkin" => match engine.checkin().await {
@@ -386,11 +400,8 @@ impl Telegram {
             _ => {
                 // Bare text that looks like a search query → treat as /search.
                 if !text.starts_with('/') {
-                    let mut fake = msg.clone();
-                    if let Some(o) = fake.as_object_mut() {
-                        o.insert("text".into(), json!(format!("/search {text}")));
-                    }
-                    Box::pin(self.handle_message(engine, s, &fake)).await;
+                    self.search_and_reply(engine, s, chat_id, user_id, text, "movie")
+                        .await;
                 }
             }
         }
@@ -504,7 +515,7 @@ impl Telegram {
             return;
         }
         let guard = engine.config_lock.lock().await;
-        let current = match engine.store.settings().await {
+        let current = match engine.store.settings_arc().await {
             Ok(s) => s,
             Err(_) => return,
         };
@@ -524,16 +535,14 @@ impl Telegram {
             return;
         }
         let queued = engine
-            .enqueue_opt(p.resource.clone(), None, None, None)
+            .enqueue_opt(p.resource, None, None, None)
             .await;
         if let Ok(Some(job)) = &queued {
-            self.state.lock().unwrap().pending.insert(
-                format!("job:{}", job.id),
-                Pending {
-                    created: now(),
-                    ..p
-                },
-            );
+            self.state
+                .lock()
+                .unwrap()
+                .job_chats
+                .insert(job.id.clone(), (p.chat_id, now()));
         }
         drop(guard);
         match queued {
@@ -574,21 +583,19 @@ impl Telegram {
 
     /// Look up the chat that queued a job (if any).
     pub fn chat_for_job(&self, job_id: &str) -> Option<i64> {
-        self.state
-            .lock()
-            .unwrap()
-            .pending
-            .get(&format!("job:{job_id}"))
-            .map(|p| p.chat_id)
+        let mut st = self.state.lock().unwrap();
+        let cutoff = now() - PENDING_TTL_SECS;
+        st.job_chats.retain(|_, &mut (_, created)| created >= cutoff);
+        st.job_chats.remove(job_id).map(|(chat_id, _)| chat_id)
     }
 }
 
-fn split_cmd(text: &str) -> (String, String) {
-    let mut parts = text.splitn(2, char::is_whitespace);
-    let cmd = parts.next().unwrap_or("").to_string();
-    // Strip @BotName suffix.
-    let cmd = cmd.split('@').next().unwrap_or(&cmd).to_string();
-    let rest = parts.next().unwrap_or("").trim().to_string();
+fn split_cmd(text: &str) -> (&str, &str) {
+    let (raw_cmd, rest) = match text.find(char::is_whitespace) {
+        Some(idx) => (&text[..idx], text[idx..].trim()),
+        None => (text, ""),
+    };
+    let cmd = raw_cmd.split('@').next().unwrap_or(raw_cmd);
     (cmd, rest)
 }
 
@@ -635,6 +642,19 @@ pub async fn run(engine: Arc<Engine>, mut stop: tokio::sync::watch::Receiver<boo
     loop {
         if *stop.borrow() {
             return;
+        }
+        let configured = engine
+            .store
+            .settings_arc()
+            .await
+            .is_ok_and(|s| s.tg_enabled && !s.tg_bot_token.is_empty() && s.has_tg_allowlist());
+        if !configured {
+            tokio::select! {
+                _ = stop.changed() => return,
+                _ = engine.settings_changed.notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {},
+            }
+            continue;
         }
         tokio::select! {
             _ = stop.changed() => return,

@@ -891,3 +891,214 @@ async fn empty_115_confirmation_is_not_reported_as_success() {
         .unwrap_err();
     assert!(error.message.contains("成功标识"));
 }
+
+#[tokio::test]
+async fn dashboard_and_static_assets_support_etag_304_and_invalidate_on_mutation() {
+    let dir = Temp::new();
+    let e = Arc::new(Engine::new(Store::open(&dir.0).await.unwrap()));
+    let srv = serve(web::router(e)).await;
+    let http = reqwest::Client::new();
+
+    // Static assets return ETag and 304 on If-None-Match.
+    for path in ["/", "/app.js", "/style.css"] {
+        let r1 = http.get(format!("{}{path}", srv.base)).send().await.unwrap();
+        assert_eq!(r1.status(), 200);
+        let etag = r1
+            .headers()
+            .get("etag")
+            .expect("static etag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            r1.headers()
+                .get("cache-control")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "private, no-cache"
+        );
+        let r2 = http
+            .get(format!("{}{path}", srv.base))
+            .header("if-none-match", &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), 304);
+        assert_eq!(r2.headers().get("etag").unwrap().to_str().unwrap(), etag);
+    }
+
+    // Set up admin session.
+    let resp = http
+        .post(format!("{}/api/auth/setup", srv.base))
+        .header("X-RE0Drive-Request", "1")
+        .json(&json!({"username":"admin","password":"fixture-password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let cookie = resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Dashboard returns ETag + Cache-Control: no-store, and 304 when unchanged.
+    let d1 = http
+        .get(format!("{}/api/dashboard", srv.base))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d1.status(), 200);
+    assert_eq!(d1.headers().get("cache-control").unwrap(), "no-store");
+    let etag1 = d1.headers().get("etag").unwrap().to_str().unwrap().to_string();
+    let body1 = d1.json::<Value>().await.unwrap();
+    assert_eq!(body1["subscriptions"].as_array().unwrap().len(), 0);
+
+    let d2 = http
+        .get(format!("{}/api/dashboard", srv.base))
+        .header("cookie", &cookie)
+        .header("if-none-match", &etag1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d2.status(), 304);
+    assert_eq!(d2.headers().get("cache-control").unwrap(), "no-store");
+
+    // Mutate via save_subscription -> ETag bumps and 200 returns new subscription.
+    let sub_resp = http
+        .post(format!("{}/api/subscriptions", srv.base))
+        .header("cookie", &cookie)
+        .header("X-RE0Drive-Request", "1")
+        .json(&json!({
+            "name":"Dune","query":"tmdb:693134","media_type":"movie",
+            "target_cid":"0","max_points":4,"quality":"","include_keywords":"",
+            "exclude_keywords":"","interval_minutes":30,"enabled":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_resp.status(), 200);
+
+    let d3 = http
+        .get(format!("{}/api/dashboard", srv.base))
+        .header("cookie", &cookie)
+        .header("if-none-match", &etag1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d3.status(), 200);
+    let etag2 = d3.headers().get("etag").unwrap().to_str().unwrap().to_string();
+    assert_ne!(etag1, etag2);
+    let body2 = d3.json::<Value>().await.unwrap();
+    assert_eq!(body2["subscriptions"].as_array().unwrap().len(), 1);
+
+    // Mutate via enqueue -> ETag bumps again.
+    let enq = http
+        .post(format!("{}/api/jobs", srv.base))
+        .header("cookie", &cookie)
+        .header("X-RE0Drive-Request", "1")
+        .json(&json!({"resource": resource(), "target_cid": "0"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enq.status(), 200);
+    let d4 = http
+        .get(format!("{}/api/dashboard", srv.base))
+        .header("cookie", &cookie)
+        .header("if-none-match", &etag2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d4.status(), 200);
+    let etag3 = d4.headers().get("etag").unwrap().to_str().unwrap().to_string();
+    assert_ne!(etag2, etag3);
+
+    // Mutate via save_settings -> ETag bumps again.
+    let s = body2["settings"].clone();
+    let save_s = http
+        .put(format!("{}/api/settings", srv.base))
+        .header("cookie", &cookie)
+        .header("X-RE0Drive-Request", "1")
+        .json(&json!({
+            "mode": s["mode"],
+            "re0_base_url": s["re0_base_url"],
+            "install_id": s["install_id"],
+            "default_target_cid": "123",
+            "default_max_points": 5,
+            "checkin_enabled": false,
+            "cookie_check_enabled": true,
+            "cookie_check_minutes": 60
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_s.status(), 200);
+    let d5 = http
+        .get(format!("{}/api/dashboard", srv.base))
+        .header("cookie", &cookie)
+        .header("if-none-match", &etag3)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(d5.status(), 200);
+    assert_ne!(d5.headers().get("etag").unwrap().to_str().unwrap(), etag3);
+}
+
+#[tokio::test]
+async fn store_caches_stay_consistent_across_mutations_and_reopen() {
+    let dir = Temp::new();
+    let store = Store::open(&dir.0).await.unwrap();
+
+    // Settings cache
+    let mut s = store.settings().await.unwrap();
+    s.default_target_cid = "777".into();
+    store.save_settings(&s).await.unwrap();
+    assert_eq!(store.settings().await.unwrap().default_target_cid, "777");
+
+    // Sessions cache
+    store.add_session("h1".into()).await.unwrap();
+    assert!(store.valid_session("h1".into()).await.unwrap());
+    store.delete_session("h1".into()).await.unwrap();
+    assert!(!store.valid_session("h1".into()).await.unwrap());
+
+    // Machine token cache
+    assert!(store.api_token_info().await.unwrap().is_none());
+    store
+        .set_api_token("tokhash1".into(), "r0d_111111".into())
+        .await
+        .unwrap();
+    assert!(store.check_api_token("tokhash1".into()).await.unwrap());
+    assert!(!store.check_api_token("wronghash".into()).await.unwrap());
+    let info = store.api_token_info().await.unwrap().unwrap();
+    assert_eq!(info["prefix"], "r0d_111111");
+    assert!(info["last_used"].is_i64());
+    store.delete_api_token().await.unwrap();
+    assert!(!store.check_api_token("tokhash1".into()).await.unwrap());
+    assert!(store.api_token_info().await.unwrap().is_none());
+
+    // Pending job cache
+    assert!(store.pending_job().await.unwrap().is_none());
+    let e = Engine::new(store.clone());
+    let mut job = e.enqueue(resource(), "42".into(), 4, None).await.unwrap().unwrap();
+    assert_eq!(store.pending_job().await.unwrap().unwrap().id, job.id);
+    job.status = "skipped".into();
+    store.save_job(&job).await.unwrap();
+    assert!(store.pending_job().await.unwrap().is_none());
+    job.status = "queued".into();
+    store.save_job(&job).await.unwrap();
+    assert_eq!(store.pending_job().await.unwrap().unwrap().id, job.id);
+
+    // Reopen verifies persisted DB state matches cache
+    drop(e);
+    drop(store);
+    let reopened = Store::open(&dir.0).await.unwrap();
+    assert_eq!(reopened.settings().await.unwrap().default_target_cid, "777");
+    assert_eq!(reopened.pending_job().await.unwrap().unwrap().id, job.id);
+}

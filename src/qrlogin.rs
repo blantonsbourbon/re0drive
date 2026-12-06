@@ -77,7 +77,7 @@ pub fn cookie_header(cookie: &Value) -> Option<String> {
     let map = cookie.as_object()?;
     let mut keys: Vec<&String> = map.keys().collect();
     let rank = |k: &str| ["UID", "CID", "SEID", "KID"].iter().position(|x| *x == k).unwrap_or(9);
-    keys.sort_by_key(|k| (rank(k), (*k).clone()));
+    keys.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
     let mut parts = vec![];
     for k in keys {
         let Some(v) = map[k].as_str() else { continue };
@@ -86,7 +86,7 @@ pub fn cookie_header(cookie: &Value) -> Option<String> {
             parts.push(format!("{k}={v}"));
         }
     }
-    if !map.get("UID").and_then(Value::as_str).is_some_and(|v| !v.is_empty()) {
+    if map.get("UID").and_then(Value::as_str).is_none_or(|v| v.is_empty()) {
         return None;
     }
     Some(parts.join("; "))
@@ -94,7 +94,7 @@ pub fn cookie_header(cookie: &Value) -> Option<String> {
 
 impl Providers {
     fn qr_url(&self, path: &str) -> String {
-        format!("{}{path}", self.qr_base.trim_end_matches('/'))
+        format!("{}{path}", self.qr_base)
     }
     /// Returns (uid, time, sign, qrcode text).
     pub async fn qr115_token(&self) -> Result<(String, String, String, String)> {
@@ -202,6 +202,8 @@ impl Engine {
                     let mut s = self.store.settings().await?;
                     s.set_cookie_115(cookie);
                     self.store.save_settings(&s).await?;
+                    self.settings_changed.notify_waiters();
+                    self.wake.notify_one();
                 }
                 let name = user["user_name"].as_str().unwrap_or("").to_string();
                 self.store
@@ -221,7 +223,7 @@ impl Engine {
         Ok(out)
     }
     pub async fn re0_qr_start(&self) -> Result<Value> {
-        let s = self.store.settings().await?;
+        let s = self.store.settings_arc().await?;
         if s.mode == "demo" {
             return Err(AppError::bad("请先切换到中转 API 模式并保存签名密钥"));
         }
@@ -231,7 +233,7 @@ impl Engine {
     }
     pub async fn re0_qr_status(&self) -> Result<Value> {
         let started = *self.qr.re0.lock().await;
-        let s = self.store.settings().await?;
+        let s = self.store.settings_arc().await?;
         let st = self.providers.status(&s).await?;
         if st["authorized"].as_bool() == Some(true) {
             *self.qr.re0.lock().await = None;

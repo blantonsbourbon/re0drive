@@ -23,7 +23,7 @@ pub enum CookieProbe {
 impl Engine {
     /// Check the stored 115 Cookie without mutating settings. Safe to call from the UI.
     pub async fn probe_cookie_115(&self) -> CookieProbe {
-        let s = match self.store.settings().await {
+        let s = match self.store.settings_arc().await {
             Ok(s) => s,
             Err(e) => return CookieProbe::Error(e.to_string()),
         };
@@ -60,15 +60,18 @@ impl Engine {
 
     /// Run a keep-alive cycle: probe, persist status, and (once) notify on expiry.
     pub async fn cookie_keepalive(&self) -> anyhow::Result<()> {
-        let s = self.store.settings().await?;
-        if !s.cookie_check_enabled {
+        self.cookie_keepalive_force(false).await
+    }
+
+    pub async fn cookie_keepalive_force(&self, force: bool) -> anyhow::Result<()> {
+        let checked = self.store.settings_arc().await?;
+        if !checked.cookie_check_enabled {
             return Ok(());
         }
-        let interval = i64::from(s.cookie_check_minutes.max(5)) * 60;
-        if s.cookie_checked_at > 0 && now() - s.cookie_checked_at < interval {
+        let interval = i64::from(checked.cookie_check_minutes.max(5)) * 60;
+        if !force && checked.cookie_checked_at > 0 && now() - checked.cookie_checked_at < interval {
             return Ok(());
         }
-        let checked = s;
         let probe = Self::probe_with(&self.providers, &checked).await;
         let _guard = self.config_lock.lock().await;
         let mut s = self.store.settings().await?;

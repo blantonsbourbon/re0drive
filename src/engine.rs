@@ -15,6 +15,8 @@ pub struct Engine {
     pub config_lock: Mutex<()>,
     pub qr: crate::qrlogin::QrSessions,
     pub tg: crate::telegram::Telegram,
+    pub wake: tokio::sync::Notify,
+    pub settings_changed: tokio::sync::Notify,
 }
 impl Engine {
     pub fn new(store: Store) -> Self {
@@ -27,6 +29,8 @@ impl Engine {
             config_lock: Mutex::new(()),
             qr: Default::default(),
             tg: Default::default(),
+            wake: tokio::sync::Notify::new(),
+            settings_changed: tokio::sync::Notify::new(),
         }
     }
     /// Queue a transfer of a caller-selected version.
@@ -45,7 +49,7 @@ impl Engine {
             Some(v) => v,
             None => match resource.unlock_points {
                 Some(p) if p >= 0 => p,
-                _ => self.store.settings().await?.default_max_points,
+                _ => self.store.settings_arc().await?.default_max_points,
             },
         };
         self.enqueue(resource, target_cid, max_points, subscription_id).await
@@ -80,7 +84,7 @@ impl Engine {
         {
             return Err(AppError::bad("资源标识、网盘类型或转存配置无效"));
         }
-        let s = self.store.settings().await?;
+        let s = self.store.settings_arc().await?;
         let key = account_key(&s);
         let job = Job {
             id: uuid::Uuid::new_v4().to_string(),
@@ -92,13 +96,14 @@ impl Engine {
             message: "等待处理".into(),
             created_at: now(),
             updated_at: now(),
-            mode: s.mode,
+            mode: s.mode.clone(),
             account_key: key,
             incremental,
             file_history: None,
             received: vec![],
         };
         if self.store.enqueue(&job).await? {
+            self.wake.notify_one();
             self.store
                 .activity("queued", &format!("已加入队列：{}", job.resource.title))
                 .await?;
@@ -138,7 +143,7 @@ impl Engine {
         if !self.store.claim_job(&job).await? {
             return Ok(());
         }
-        let settings = self.store.settings().await?;
+        let settings = self.store.settings_arc().await?;
         if account_key(&settings) != job.account_key {
             let status = if job.incremental { "failed" } else { "needs_review" };
             self.update(
@@ -206,7 +211,7 @@ impl Engine {
         }
         // Keep the checked account stable throughout external writes.
         let guard = self.config_lock.lock().await;
-        if account_key(&self.store.settings().await?) != job.account_key {
+        if account_key(&*self.store.settings_arc().await?) != job.account_key {
             drop(guard);
             self.update(
                 &mut job,
@@ -241,8 +246,12 @@ impl Engine {
             // Full transfers still send the top-level package. Only seed history when the
             // manifest can be read and the folder contents did not change during the copy.
             let nested = root.iter().any(|e| e.is_dir);
-            let before = self.providers.share_files(&share, root.clone()).await.ok();
-            let target_before = self.providers.receive_snapshot(&settings, &job.target_cid).await.ok();
+            let (before, target_before) = tokio::join!(
+                self.providers.share_files(&share, root.clone()),
+                self.providers.receive_snapshot(&settings, &job.target_cid),
+            );
+            let before = before.ok();
+            let target_before = target_before.ok();
             let confirmed = self.providers.receive_entries(&settings, &share, &job.target_cid, &root).await?;
             let files = match (confirmed, before) {
                 (true, Some(files)) if !nested || self.providers.share_files(&share, root.clone()).await
@@ -300,7 +309,7 @@ impl Engine {
             return self.update(job, "failed", "新增文件包含同名条目，无法安全接收到同一目录，未发起接收").await;
         }
         let guard = self.config_lock.lock().await;
-        if account_key(&self.store.settings().await?) != job.account_key {
+        if account_key(&*self.store.settings_arc().await?) != job.account_key {
             drop(guard);
             return self.update(job, "failed", "账号或连接模式已变化，未发起接收").await;
         }
@@ -354,7 +363,7 @@ impl Engine {
         Ok(())
     }
     pub async fn scan(&self, rule: Subscription) -> anyhow::Result<()> {
-        let settings = self.store.settings().await?;
+        let settings = self.store.settings_arc().await?;
         let result = self
             .providers
             .search(&settings, &rule.query, &rule.media_type)
@@ -363,23 +372,19 @@ impl Engine {
         let message = match result {
             Err(e) => format!("检查失败：{}", e.message),
             Ok(items) => {
-                if account_key(&settings) != account_key(&self.store.settings().await?) {
+                if account_key(&settings) != account_key(&*self.store.settings_arc().await?) {
                     return Ok(());
                 }
-                let current = self
-                    .store
-                    .subscriptions()
-                    .await?
-                    .into_iter()
-                    .find(|r| r.id == rule.id);
+                let current = self.store.subscription(&rule.id).await?;
                 let Some(rule) = current.filter(|r| {
                     r.enabled && r.query == rule.query && r.media_type == rule.media_type
                 }) else {
                     return Ok(());
                 };
+                let matcher = rule.matcher();
                 let matches = items
                     .into_iter()
-                    .filter(|r| rule.matches(r))
+                    .filter(|r| matcher.matches(r))
                     .collect::<Vec<_>>();
                 let count = matches.len();
                 // Subscriptions never unlock by themselves (not even 0-point or auto_transfer rules):
@@ -425,11 +430,15 @@ impl Engine {
             if *stop.borrow() {
                 return Ok(());
             }
-            tokio::select! {_ = interval.tick()=>{},_ = stop.changed()=>{return Ok(());}}
-            if *stop.borrow() {
-                return Ok(());
+            tokio::select! {
+                _ = interval.tick() => {},
+                _ = self.wake.notified() => {},
+                _ = stop.changed() => { return Ok(()); }
             }
-            if let Some(job) = self.store.pending_job().await? {
+            while !*stop.borrow() {
+                let Some(job) = self.store.pending_job().await? else {
+                    break;
+                };
                 if let Err(e) = self.execute_job(job).await {
                     tracing::error!(error=%e,"job persistence failed");
                     return Err(e);
@@ -438,14 +447,7 @@ impl Engine {
             if *stop.borrow() {
                 return Ok(());
             }
-            for rule in self
-                .store
-                .subscriptions()
-                .await?
-                .into_iter()
-                .filter(|r| r.enabled && r.next_run <= now())
-                .take(3)
-            {
+            for rule in self.store.due_subscriptions(now(), 3).await? {
                 if *stop.borrow() {
                     return Ok(());
                 }
@@ -462,15 +464,18 @@ impl Engine {
             if *stop.borrow() {
                 return Ok(());
             }
-            let s = self.store.settings().await?;
-            let day = chrono::Local::now().format("%Y-%m-%d").to_string();
-            if s.checkin_enabled && s.last_checkin_day != day && now() >= next_checkin_retry {
-                next_checkin_retry = now() + 3600;
-                if let Err(e) = self.checkin().await {
-                    let _ = self
-                        .store
-                        .activity("error", &format!("签到失败：{}", e.message))
-                        .await;
+            let s = self.store.settings_arc().await?;
+            let ts = now();
+            if s.checkin_enabled && ts >= next_checkin_retry {
+                let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+                if s.last_checkin_day != day {
+                    next_checkin_retry = ts + 3600;
+                    if let Err(e) = self.checkin().await {
+                        let _ = self
+                            .store
+                            .activity("error", &format!("签到失败：{}", e.message))
+                            .await;
+                    }
                 }
             }
         }
