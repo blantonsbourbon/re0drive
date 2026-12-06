@@ -54,6 +54,18 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub fn set_cookie_115(&mut self, cookie: String) {
+        if self.cookie_115 != cookie {
+            self.cookie_115 = cookie;
+            self.cookie_status = if self.cookie_115.is_empty() {
+                "expired".into()
+            } else {
+                "unknown".into()
+            };
+            self.cookie_checked_at = 0;
+            self.cookie_alerted = false;
+        }
+    }
     /// Parsed Telegram allowlist (ignores blanks / non-numeric entries).
     pub fn tg_allowlist(&self) -> Vec<i64> {
         self.tg_allowed_chats

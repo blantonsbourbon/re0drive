@@ -204,11 +204,24 @@ impl Engine {
                 _ => {}
             }
         }
+        // Keep the checked account stable throughout external writes.
+        let guard = self.config_lock.lock().await;
+        if account_key(&self.store.settings().await?) != job.account_key {
+            drop(guard);
+            self.update(
+                &mut job,
+                "needs_review",
+                "账号或连接模式已变化，请核对后重新提交",
+            )
+            .await?;
+            return Ok(());
+        }
         self.update(&mut job, "unlocking", "正在取得分享链接")
             .await?;
         let link = match self.providers.unlock(&settings, &job.resource.slug).await {
             Ok(link) => link,
             Err(e) => {
+                drop(guard);
                 self.update(&mut job, "needs_review", e.message).await?;
                 return Ok(());
             }
@@ -216,6 +229,7 @@ impl Engine {
         let share = match parse_115_share(&link) {
             Ok(share) => share,
             Err(e) => {
+                drop(guard);
                 return self.update(&mut job, "needs_review", e.message).await;
             }
         };
@@ -237,6 +251,7 @@ impl Engine {
             };
             Ok::<_, AppError>((root, target_before, files))
         }.await;
+        drop(guard);
         match received {
             Ok((entries, target_before, files)) => {
                 self.finish_receive(&mut job, &settings, &entries, target_before.as_deref(), files.as_deref().map(|files| (share.0.as_str(), files))).await?;
@@ -407,12 +422,21 @@ impl Engine {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut next_checkin_retry = 0i64;
         loop {
+            if *stop.borrow() {
+                return Ok(());
+            }
             tokio::select! {_ = interval.tick()=>{},_ = stop.changed()=>{return Ok(());}}
+            if *stop.borrow() {
+                return Ok(());
+            }
             if let Some(job) = self.store.pending_job().await? {
                 if let Err(e) = self.execute_job(job).await {
                     tracing::error!(error=%e,"job persistence failed");
                     return Err(e);
                 }
+            }
+            if *stop.borrow() {
+                return Ok(());
             }
             for rule in self
                 .store
@@ -422,12 +446,21 @@ impl Engine {
                 .filter(|r| r.enabled && r.next_run <= now())
                 .take(3)
             {
+                if *stop.borrow() {
+                    return Ok(());
+                }
                 if let Err(e) = self.scan(rule).await {
                     tracing::error!(error=%e,"subscription scan failed");
                 }
             }
+            if *stop.borrow() {
+                return Ok(());
+            }
             if let Err(e) = self.cookie_keepalive().await {
                 tracing::warn!(error=%e, "cookie keep-alive failed");
+            }
+            if *stop.borrow() {
+                return Ok(());
             }
             let s = self.store.settings().await?;
             let day = chrono::Local::now().format("%Y-%m-%d").to_string();

@@ -557,6 +557,124 @@ async fn credentials_or_subscription_changes_stop_queued_jobs() {
     assert_eq!(f.unlocks.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
+async fn account_changes_stop_after_price_check_and_wait_during_external_writes() {
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+
+    for path in ["/api/shares/fixture-share", "/api/resources/unlock"] {
+        let f = Fixture::new(Some(2), false, false);
+        *f.paused_path.lock().unwrap() = Some(path);
+        let (_dir, _upstream, engine) = harness(f.clone()).await;
+        let engine = Arc::new(engine);
+        let app = serve(web::router(engine.clone())).await;
+        let token = "a".repeat(64);
+        engine
+            .store
+            .add_session(hex::encode(Sha256::digest(token.as_bytes())))
+            .await
+            .unwrap();
+        let s = engine.store.settings().await.unwrap();
+        let settings = json!({
+            "mode": s.mode, "re0_base_url": s.re0_base_url,
+            "install_id": "another-install", "default_target_cid": s.default_target_cid,
+            "default_max_points": s.default_max_points, "checkin_enabled": s.checkin_enabled,
+        });
+        let job = engine
+            .enqueue(resource(), "42".into(), 4, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let id = job.id.clone();
+        let worker = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.execute_job(job).await.unwrap() }
+        });
+        tokio::time::timeout(Duration::from_secs(2), f.request_started.notified())
+            .await
+            .unwrap();
+        let mut update = tokio::spawn(async move {
+            reqwest::Client::new()
+                .put(format!("{}/api/settings", app.base))
+                .header("cookie", format!("re0drive_session={token}"))
+                .header("X-RE0Drive-Request", "1")
+                .json(&settings)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        });
+        if path.starts_with("/api/shares/") {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), &mut update)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                200
+            );
+            f.resume_request.notify_one();
+            worker.await.unwrap();
+            assert_eq!(
+                engine.store.job(id).await.unwrap().unwrap().status,
+                "needs_review"
+            );
+            assert_eq!(f.unlocks.load(Ordering::SeqCst), 0);
+            assert_eq!(f.receives.load(Ordering::SeqCst), 0);
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut update)
+                    .await
+                    .is_err()
+            );
+            f.resume_request.notify_one();
+            worker.await.unwrap();
+            assert_eq!(update.await.unwrap(), 200);
+            assert_eq!(
+                engine.store.job(id).await.unwrap().unwrap().status,
+                "success"
+            );
+            assert_eq!(f.unlocks.load(Ordering::SeqCst), 1);
+            assert_eq!(f.receives.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn shutdown_finishes_current_transfer_without_starting_checkin() {
+    use std::time::Duration;
+
+    let f = Fixture::new(Some(2), false, false);
+    *f.paused_path.lock().unwrap() = Some("/api/shares/fixture-share");
+    let (_dir, _upstream, engine) = harness(f.clone()).await;
+    let engine = Arc::new(engine);
+    let mut settings = engine.store.settings().await.unwrap();
+    settings.checkin_enabled = true;
+    settings.cookie_check_enabled = false;
+    engine.store.save_settings(&settings).await.unwrap();
+    let job = engine
+        .enqueue(resource(), "42".into(), 4, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let (stop, receiver) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(engine.clone().run(receiver));
+    tokio::time::timeout(Duration::from_secs(2), f.request_started.notified())
+        .await
+        .unwrap();
+    stop.send(true).unwrap();
+    f.resume_request.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        engine.store.job(job.id).await.unwrap().unwrap().status,
+        "success"
+    );
+    assert_eq!(f.checkins.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn restart_recovers_jobs_beyond_the_display_limit_and_keeps_config_encrypted() {
     let dir = Temp::new();
     let store = Store::open(&dir.0).await.unwrap();

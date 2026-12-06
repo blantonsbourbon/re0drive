@@ -59,6 +59,8 @@ docker compose start re0drive
 
 目标目录 ID 为 `0` 时接收到根目录。Cookie 失效时在设置中更新或扫码重登。更换中转地址、安装标识、签名密钥、115 Cookie 或连接模式后，旧队列不会沿用新账号上下文，请重新创建任务。
 
+任务在查价后、解锁前再次核对账号。已经进入解锁/接收阶段时，配置保存和扫码 Cookie 写入会等待外部写入结束；期间的转存继续使用同一份账号配置。Telegram 搜索按钮绑定搜索时的账号，更换账号或 Bot 后需要重新搜索。
+
 ## 功能边界与任务状态
 
 - 交互搜索**不按积分上限过滤**；订阅只列候选、**从不自动解锁**（含 0 积分与旧 `auto_transfer`）。
@@ -75,5 +77,7 @@ cargo build --release --locked && tests/smoke.sh
 ```
 
 `tests/smoke.sh` 自带 mock（RE0 / 115 / TMDB / Telegram）与代理绊线，不触达真实第三方。详见 [verification.md](verification.md)。
+
+整体架构审查与本轮优化见 [architecture-review.md](architecture-review.md)。
 
 镜像标签由 `.github/workflows/docker.yml` 在推送 `main` / `v*` / `workflow_dispatch` 时构建：`latest`、`sha-<7位>`，以及 `v1.2.3` → `1.2.3` / `1.2`（`v0.x` 不生成裸主版本号标签）。

@@ -4,7 +4,7 @@
 //! `editMessageText`). No public webhook. Token and allowlist come from encrypted settings;
 //! the token is never echoed. Only allowlisted chat/user ids may search or transfer.
 use crate::{
-    engine::Engine,
+    engine::{Engine, account_key},
     models::{Resource, Settings},
     store::now,
 };
@@ -24,12 +24,14 @@ const PENDING_TTL_SECS: i64 = 30 * 60;
 #[derive(Clone)]
 struct Pending {
     resource: Resource,
+    account_key: String,
     chat_id: i64,
     created: i64,
 }
 
 #[derive(Default)]
 struct State {
+    bot_token: String,
     offset: i64,
     pending: HashMap<String, Pending>,
 }
@@ -116,17 +118,22 @@ impl Telegram {
     async fn api(&self, token: &str, method: &str, body: Option<Value>) -> Result<Value, String> {
         let url = format!("{}/bot{}/{}", self.base.trim_end_matches('/'), token, method);
         let mut req = self.http.post(&url);
+        if method != "getUpdates" {
+            req = req.timeout(Duration::from_secs(10));
+        }
         if let Some(b) = body {
             req = req.json(&b);
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
-        let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
+        let v = crate::providers::read_json(resp, "Telegram")
+            .await
+            .map_err(|e| e.message)?;
         if v.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(v
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or("telegram api error")
-                .into());
+                .replace(token, "[redacted]"));
         }
         Ok(v.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -166,7 +173,16 @@ impl Telegram {
         if !s.tg_enabled || s.tg_bot_token.is_empty() || s.tg_allowlist().is_empty() {
             return Ok(());
         }
-        let offset = self.state.lock().unwrap().offset;
+        let offset = {
+            let mut st = self.state.lock().unwrap();
+            if st.bot_token != s.tg_bot_token {
+                st.bot_token = s.tg_bot_token.clone();
+                st.offset = 0;
+                st.pending.clear();
+            }
+            st.pending.retain(|_, p| p.created >= now() - PENDING_TTL_SECS);
+            st.offset
+        };
         let result = match self
             .api(
                 &s.tg_bot_token,
@@ -184,18 +200,20 @@ impl Telegram {
         };
         let updates = result.as_array().cloned().unwrap_or_default();
         for u in updates {
+            let current = engine.store.settings().await?;
+            if !current.tg_enabled || current.tg_bot_token != s.tg_bot_token {
+                return Ok(());
+            }
             let update_id = u.get("update_id").and_then(Value::as_i64).unwrap_or(0);
             {
                 let mut st = self.state.lock().unwrap();
-                st.offset = update_id + 1;
-                // Drop expired pending transfers.
-                let cutoff = now() - PENDING_TTL_SECS;
-                st.pending.retain(|_, p| p.created >= cutoff);
+                st.offset = st.offset.max(update_id.saturating_add(1));
+                st.pending.retain(|_, p| p.created >= now() - PENDING_TTL_SECS);
             }
             if let Some(cb) = u.get("callback_query") {
-                self.handle_callback(engine, &s, cb).await;
+                self.handle_callback(engine, &current, cb).await;
             } else if let Some(msg) = u.get("message") {
-                self.handle_message(engine, &s, msg).await;
+                self.handle_message(engine, &current, msg).await;
             }
         }
         Ok(())
@@ -275,6 +293,12 @@ impl Telegram {
                         return;
                     }
                 };
+                if !settings.tg_enabled
+                    || settings.tg_bot_token != s.tg_bot_token
+                    || !Self::allowed(&settings, chat_id, user_id)
+                {
+                    return;
+                }
                 let resources = match engine
                     .providers
                     .search_with(&settings, &rest, None, media)
@@ -300,7 +324,7 @@ impl Telegram {
                     return;
                 }
                 let _ = self
-                    .send_results(engine, s, chat_id, &resources)
+                    .send_results(&settings, chat_id, &resources)
                     .await;
             }
             "/checkin" => match engine.checkin().await {
@@ -374,7 +398,6 @@ impl Telegram {
 
     async fn send_results(
         &self,
-        _engine: &Engine,
         s: &Settings,
         chat_id: i64,
         resources: &[Resource],
@@ -423,6 +446,7 @@ impl Telegram {
                     key.clone(),
                     Pending {
                         resource: r.clone(),
+                        account_key: account_key(s),
                         chat_id,
                         created: now(),
                     },
@@ -479,14 +503,44 @@ impl Telegram {
             let _ = self.answer_callback(&s.tg_bot_token, id, "会话不匹配").await;
             return;
         }
-        let _ = self
-            .answer_callback(&s.tg_bot_token, id, "已加入转存队列")
-            .await;
-        match engine
+        let guard = engine.config_lock.lock().await;
+        let current = match engine.store.settings().await {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        if !current.tg_enabled || current.tg_bot_token != s.tg_bot_token {
+            return;
+        }
+        if !Self::allowed(&current, chat_id, user_id) {
+            drop(guard);
+            let _ = self.answer_callback(&s.tg_bot_token, id, "未授权").await;
+            return;
+        }
+        if p.account_key != account_key(&current) {
+            drop(guard);
+            let _ = self
+                .answer_callback(&s.tg_bot_token, id, "账号已变化，请重新搜索")
+                .await;
+            return;
+        }
+        let queued = engine
             .enqueue_opt(p.resource.clone(), None, None, None)
-            .await
-        {
+            .await;
+        if let Ok(Some(job)) = &queued {
+            self.state.lock().unwrap().pending.insert(
+                format!("job:{}", job.id),
+                Pending {
+                    created: now(),
+                    ..p
+                },
+            );
+        }
+        drop(guard);
+        match queued {
             Ok(Some(job)) => {
+                let _ = self
+                    .answer_callback(&s.tg_bot_token, id, "已加入转存队列")
+                    .await;
                 let _ = self
                     .send_html(
                         &s.tg_bot_token,
@@ -499,16 +553,6 @@ impl Telegram {
                         None,
                     )
                     .await;
-                // Remember which chat to notify when the job finishes.
-                let mut st = self.state.lock().unwrap();
-                st.pending.insert(
-                    format!("job:{}", job.id),
-                    Pending {
-                        resource: p.resource,
-                        chat_id,
-                        created: now(),
-                    },
-                );
             }
             Ok(None) => {
                 let _ = self
@@ -598,16 +642,8 @@ pub async fn run(engine: Arc<Engine>, mut stop: tokio::sync::watch::Receiver<boo
                 if let Err(e) = engine.tg.poll_once(&engine).await {
                     warn!(error=%e, "telegram poll");
                 }
-                // When bot is disabled, don't spin.
-                let enabled = engine
-                    .store
-                    .settings()
-                    .await
-                    .map(|s| s.tg_enabled && !s.tg_bot_token.is_empty())
-                    .unwrap_or(false);
-                if !enabled {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
+                // Empty polls and incomplete bot settings must not spin.
+                tokio::time::sleep(Duration::from_secs(1)).await;
             } => {}
         }
     }

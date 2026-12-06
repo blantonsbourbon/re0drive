@@ -501,8 +501,8 @@ impl Providers {
         Ok(true)
     }
     /// List the newest entries of a 115 folder with the user's cookie (read-only).
-    pub async fn list_115_dir(&self, s: &Settings, cid: &str) -> Result<Vec<Value>> {
-        self.list_115_files(s, cid, 1150, false).await
+    pub async fn list_115_dir(&self, s: &Settings, cid: &str, limit: usize) -> Result<Vec<Value>> {
+        self.list_115_files(s, cid, limit, false).await
     }
     pub(crate) async fn receive_snapshot(&self, s: &Settings, cid: &str) -> Result<Vec<Value>> {
         if s.mode == "demo" { return Ok(vec![]); }

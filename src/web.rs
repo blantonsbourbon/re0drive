@@ -454,7 +454,6 @@ async fn save_settings(
         })
         .collect::<Vec<_>>()
         .join(",");
-    let cookie_before = s.cookie_115.clone();
     for (target, value, clear) in [
         (
             &mut s.re0_shared_secret,
@@ -462,7 +461,6 @@ async fn save_settings(
             v.clear_re0_secret,
         ),
         (&mut s.tmdb_api_key, v.tmdb_api_key, v.clear_tmdb_key),
-        (&mut s.cookie_115, v.cookie_115, v.clear_115_cookie),
         (&mut s.tg_bot_token, v.tg_bot_token, v.clear_tg_token),
     ] {
         if clear {
@@ -471,11 +469,10 @@ async fn save_settings(
             *target = value.trim().into();
         }
     }
-    // Replacing the Cookie resets expiry state so a new login can be probed immediately.
-    if s.cookie_115 != cookie_before {
-        s.cookie_status = if s.cookie_115.is_empty() { "expired".into() } else { "unknown".into() };
-        s.cookie_checked_at = 0;
-        s.cookie_alerted = false;
+    if v.clear_115_cookie {
+        s.set_cookie_115(String::new());
+    } else if !v.cookie_115.trim().is_empty() {
+        s.set_cookie_115(v.cookie_115.trim().into());
     }
     app.store.save_settings(&s).await?;
     app.store

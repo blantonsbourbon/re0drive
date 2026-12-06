@@ -37,7 +37,7 @@ impl Engine {
         if s.mode == "demo" {
             return CookieProbe::Valid;
         }
-        match providers.list_115_dir(s, "0").await {
+        match providers.list_115_dir(s, "0", 1).await {
             Ok(_) => CookieProbe::Valid,
             Err(e) => {
                 let m = e.message.to_lowercase();
@@ -68,9 +68,17 @@ impl Engine {
         if s.cookie_checked_at > 0 && now() - s.cookie_checked_at < interval {
             return Ok(());
         }
-        let probe = Self::probe_with(&self.providers, &s).await;
+        let checked = s;
+        let probe = Self::probe_with(&self.providers, &checked).await;
         let _guard = self.config_lock.lock().await;
         let mut s = self.store.settings().await?;
+        if !s.cookie_check_enabled
+            || s.cookie_115 != checked.cookie_115
+            || s.mode != checked.mode
+            || s.cookie_checked_at != checked.cookie_checked_at
+        {
+            return Ok(());
+        }
         s.cookie_checked_at = now();
         match probe {
             CookieProbe::Valid => {
@@ -93,6 +101,7 @@ impl Engine {
                     s.cookie_alerted = true;
                 }
                 self.store.save_settings(&s).await?;
+                drop(_guard);
                 if first {
                     warn!("115 cookie probe: expired / empty");
                     let _ = self

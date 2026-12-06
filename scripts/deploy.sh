@@ -184,7 +184,6 @@ main() {
   dir=$(resolve_dir)
   img=$(image_ref)
   log "install dir: $dir"
-  log "image:       $img"
 
   mkdir -p "$dir"
   write_compose "$dir"
@@ -204,7 +203,6 @@ main() {
   docker_login_maybe
 
   cd "$dir"
-  export RE0DRIVE_IMAGE="$img"
   log "pulling…"
   compose pull
   log "starting…"

@@ -200,7 +200,7 @@ impl Engine {
                 {
                     let _guard = self.config_lock.lock().await;
                     let mut s = self.store.settings().await?;
-                    s.cookie_115 = cookie;
+                    s.set_cookie_115(cookie);
                     self.store.save_settings(&s).await?;
                 }
                 let name = user["user_name"].as_str().unwrap_or("").to_string();

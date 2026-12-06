@@ -66,6 +66,10 @@ struct Calls {
     cookie_ok: Mutex<bool>,
     tg_sent: Mutex<Vec<Value>>,
     tg_updates: Mutex<Vec<Value>>,
+    tg_offsets: Mutex<Vec<i64>>,
+    paused_path: Mutex<Option<&'static str>>,
+    request_started: tokio::sync::Notify,
+    resume_request: tokio::sync::Notify,
 }
 impl Calls {
     fn push(&self, s: impl Into<String>) {
@@ -82,6 +86,11 @@ async fn fixture(State(c): State<Arc<Calls>>, req: Request) -> Response {
     let headers = req.headers().clone();
     let body = to_bytes(req.into_body(), 64 * 1024).await.unwrap();
     let path = uri.path().to_string();
+    let paused = *c.paused_path.lock().unwrap() == Some(path.as_str());
+    if paused {
+        c.request_started.notify_one();
+        c.resume_request.notified().await;
+    }
     let q: HashMap<String, String> = Url::parse(&format!("http://x{uri}"))
         .unwrap()
         .query_pairs()
@@ -93,6 +102,8 @@ async fn fixture(State(c): State<Arc<Calls>>, req: Request) -> Response {
         let method_name = rest.split('/').nth(1).unwrap_or("");
         c.push(format!("TG {method_name}"));
         if method_name == "getUpdates" {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            c.tg_offsets.lock().unwrap().push(request["offset"].as_i64().unwrap());
             let mut u = c.tg_updates.lock().unwrap();
             let out = u.drain(..).collect::<Vec<_>>();
             return j(json!({"ok": true, "result": out}));
@@ -134,7 +145,7 @@ async fn fixture(State(c): State<Arc<Calls>>, req: Request) -> Response {
 
     // --- 115 ---
     if path == "/files" {
-        c.push(format!("FILES cid={}", q.get("cid").cloned().unwrap_or_default()));
+        c.push(format!("FILES cid={} limit={}", q.get("cid").cloned().unwrap_or_default(), q.get("limit").cloned().unwrap_or_default()));
         if !*c.cookie_ok.lock().unwrap() {
             return j(json!({"state":false,"error":"请先登录","errno":990001}));
         }
@@ -188,6 +199,7 @@ async fn harness(cookie_ok: bool) -> (Temp, Server, Arc<Engine>, Arc<Calls>) {
 async fn cookie_keepalive_detects_expiry_and_alerts_once() {
     let (_d, _s, e, c) = harness(false).await; // cookie rejected
     e.cookie_keepalive().await.unwrap();
+    assert!(c.all().iter().any(|call| call == "FILES cid=0 limit=1"));
     let s = e.store.settings().await.unwrap();
     assert_eq!(s.cookie_status, "expired");
     assert!(s.cookie_alerted);
@@ -214,6 +226,157 @@ async fn cookie_keepalive_detects_expiry_and_alerts_once() {
     assert_eq!(s.cookie_status, "valid");
     assert!(!s.cookie_alerted);
     assert!(matches!(e.probe_cookie_115().await, CookieProbe::Valid));
+}
+
+#[tokio::test]
+async fn stale_cookie_probes_do_not_overwrite_current_configuration() {
+    for change in ["cookie", "mode", "disabled", "newer_probe"] {
+        let (_dir, _upstream, engine, calls) = harness(false).await;
+        *calls.paused_path.lock().unwrap() = Some("/files");
+        let probe = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.cookie_keepalive().await.unwrap() }
+        });
+        tokio::time::timeout(Duration::from_secs(2), calls.request_started.notified())
+            .await
+            .unwrap();
+        let mut settings = engine.store.settings().await.unwrap();
+        match change {
+            "cookie" => settings.cookie_115 = "UID=new; CID=new; SEID=new".into(),
+            "mode" => settings.mode = "demo".into(),
+            "disabled" => settings.cookie_check_enabled = false,
+            _ => {
+                settings.cookie_status = "valid".into();
+                settings.cookie_checked_at = re0drive::store::now();
+            }
+        }
+        engine.store.save_settings(&settings).await.unwrap();
+        calls.resume_request.notify_one();
+        probe.await.unwrap();
+        let current = engine.store.settings().await.unwrap();
+        assert_eq!(current.cookie_status, settings.cookie_status, "{change}");
+        assert_eq!(
+            current.cookie_checked_at, settings.cookie_checked_at,
+            "{change}"
+        );
+        assert!(!current.cookie_alerted, "{change}");
+        assert!(calls.tg_sent.lock().unwrap().is_empty(), "{change}");
+    }
+}
+
+#[tokio::test]
+async fn telegram_rechecks_allowlist_after_long_poll() {
+    let (_dir, _upstream, engine, calls) = harness(true).await;
+    *calls.paused_path.lock().unwrap() = Some("/bot123:ABC/getUpdates");
+    calls.tg_updates.lock().unwrap().push(
+        json!({"update_id":1,"message":{"chat":{"id":42},"from":{"id":42},"text":"/movie 550"}}),
+    );
+    let poll = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.tg.poll_once(&engine).await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(2), calls.request_started.notified())
+        .await
+        .unwrap();
+    let mut settings = engine.store.settings().await.unwrap();
+    settings.tg_allowed_chats = "99".into();
+    engine.store.save_settings(&settings).await.unwrap();
+    calls.resume_request.notify_one();
+    poll.await.unwrap();
+    assert!(!calls.all().iter().any(|call| call.starts_with("RELAY")));
+    assert!(engine.store.pending_job().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn telegram_old_buttons_do_not_transfer_after_account_or_bot_changes() {
+    for change_bot in [false, true] {
+        let (_dir, _upstream, engine, calls) = harness(true).await;
+        calls.tg_updates.lock().unwrap().push(json!({"update_id":100,"message":{"chat":{"id":42},"from":{"id":42},"text":"/movie 550"}}));
+        engine.tg.poll_once(&engine).await.unwrap();
+        let callback = calls
+            .tg_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|message| {
+                message
+                    .pointer("/reply_markup/inline_keyboard/0/0/callback_data")
+                    .cloned()
+            })
+            .unwrap();
+        let mut settings = engine.store.settings().await.unwrap();
+        if change_bot {
+            settings.tg_bot_token = "789:DEF".into();
+        } else {
+            settings.install_id = "another-account".into();
+        }
+        engine.store.save_settings(&settings).await.unwrap();
+        calls.tg_updates.lock().unwrap().push(json!({"update_id":1,"callback_query":{"id":"old-button","from":{"id":42},"message":{"chat":{"id":42}},"data":callback}}));
+        engine.tg.poll_once(&engine).await.unwrap();
+        assert!(
+            engine.store.pending_job().await.unwrap().is_none(),
+            "bot changed: {change_bot}"
+        );
+        if change_bot {
+            assert_eq!(*calls.tg_offsets.lock().unwrap(), vec![0, 0]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn telegram_worker_pauses_between_empty_polls_and_stops_promptly() {
+    let (_dir, _server, engine, calls) = harness(true).await;
+    let (stop, receiver) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(re0drive::telegram::run(engine, receiver));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while calls.tg_offsets.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*calls.tg_offsets.lock().unwrap(), vec![0]);
+}
+
+#[tokio::test]
+async fn telegram_errors_are_bounded_and_never_include_bot_tokens() {
+    let token = "123:secret-token";
+    let unreachable = Telegram::with_base("http://127.0.0.1:0".into());
+    let error = unreachable
+        .send_html(token, 42, "test", None)
+        .await
+        .unwrap_err();
+    assert!(!error.contains(token), "{error}");
+    for (body, expected) in [
+        ("not-json".to_string(), "非 JSON"),
+        (
+            json!({"ok":true,"result":"x".repeat(4 * 1024 * 1024)}).to_string(),
+            "响应过大",
+        ),
+        (
+            json!({"ok":false,"description":format!("rejected token {token}")}).to_string(),
+            "rejected token",
+        ),
+    ] {
+        let server = serve(Router::new().fallback(any(move || {
+            let body = body.clone();
+            async move { Response::new(Body::from(body)) }
+        })))
+        .await;
+        let telegram = Telegram::with_base(server.base.clone());
+        let error = telegram
+            .send_html(token, 42, "test", None)
+            .await
+            .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains(token), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -306,7 +469,7 @@ async fn leftover_nullbr_settings_ignored_on_load() {
     let dir = Temp(std::env::temp_dir().join(format!("re0drive-legacy-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let store = Store::open(&dir.0).await.unwrap();
-    let mut s = store.settings().await.unwrap();
+    let s = store.settings().await.unwrap();
     // Round-trip through JSON with extra fields the way an old blob would.
     let mut v = serde_json::to_value(&s).unwrap();
     v.as_object_mut().unwrap().insert("nullbr_enabled".into(), json!(true));

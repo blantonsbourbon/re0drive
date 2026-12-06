@@ -57,6 +57,12 @@ async fn setup(script: Vec<i64>) -> (Arc<Engine>, Arc<Fx>, tokio::task::JoinHand
 #[tokio::test]
 async fn qr115_waiting_scanned_confirmed_saves_encrypted_cookie() {
     let (engine, fx, task, dir) = setup(vec![0, 1, 2]).await;
+    let mut old = engine.store.settings().await.unwrap();
+    old.cookie_115 = "UID=old; CID=old; SEID=old".into();
+    old.cookie_status = "expired".into();
+    old.cookie_checked_at = re0drive::store::now();
+    old.cookie_alerted = true;
+    engine.store.save_settings(&old).await.unwrap();
     let start = engine.qr115_start("alipaymini").await.unwrap();
     assert_eq!(start["uid"], "fxuid1");
     let qr = start["qr"].as_str().unwrap();
@@ -70,6 +76,9 @@ async fn qr115_waiting_scanned_confirmed_saves_encrypted_cookie() {
     let s = engine.store.settings().await.unwrap();
     assert_eq!(s.cookie_115, "UID=42_A1_1; CID=cidv; SEID=seidv; KID=kidv");
     assert_eq!(s.public()["has_115_cookie"], true);
+    assert_eq!(s.cookie_status, "unknown");
+    assert_eq!(s.cookie_checked_at, 0);
+    assert!(!s.cookie_alerted);
     // A repeated poll after success must not log in twice.
     assert_eq!(engine.qr115_status("fxuid1").await.unwrap()["status"], "expired");
     assert_eq!(fx.logins.lock().unwrap().len(), 1);
